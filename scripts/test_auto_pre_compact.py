@@ -203,7 +203,7 @@ def create_mock_t3_db(
 class AutoPreCompactTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
-        self.tmp = Path(self.tmpdir.name)
+        self.tmp = Path(self.tmpdir.name).resolve()
         self.db = self.tmp / "statev2.sqlite"
         self.transcript = self.tmp / "transcript_full.jsonl"
         self.data_dir = self.tmp / "data"

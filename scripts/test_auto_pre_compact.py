@@ -219,7 +219,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "idle_minutes_threshold": 15,
                     "bypass_window_seconds": 120,
                     "ignore_subagents": True,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                     "force_prefixes": ["!force"],
                     "exempt_commands": ["/compact", "/handoff"],
@@ -725,7 +725,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "idle_minutes_threshold": 60,
                     "bypass_window_seconds": 120,
                     "ignore_subagents": True,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                     "force_prefixes": ["!force"],
                     "exempt_commands": ["/compact", "/handoff"],
@@ -913,7 +913,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "idle_minutes_threshold": 60,
                     "bypass_window_seconds": 300,
                     "ignore_subagents": True,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                     "force_prefixes": ["!force"],
                     "exempt_commands": ["/compact", "/handoff"],
@@ -1037,7 +1037,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "idle_minutes_threshold": 60,
                     "bypass_window_seconds": 300,
                     "ignore_subagents": True,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                     "force_prefixes": ["!force"],
                     "exempt_commands": ["/compact", "/handoff"],
@@ -1406,19 +1406,25 @@ class AutoPreCompactTests(unittest.TestCase):
 
     def test_load_config_handles_invalid_and_overflow_busy_defer_safely(self) -> None:
         """Omitted, 0, non-numeric, bool, or 1e309 overflow falls back consistently without skipping later fields."""
+        custom_abs_db = str((self.tmp / "custom" / "statev2.sqlite").resolve())
         base = {
             "enabled": True,
             "pre_compact_idle_minutes": 25,
             "max_pre_compact_idle_minutes": 35,
             "idle_minutes_threshold": 45,
-            "t3_state_db": "/custom/statev2.sqlite",
+            "t3_state_db": custom_abs_db,
         }
+        overflow_raw = (
+            '{"enabled": true, "pre_compact_idle_minutes": 25, '
+            '"max_pre_compact_idle_minutes": 35, "max_busy_defer_idle_minutes": 1e309, '
+            '"idle_minutes_threshold": 45, "t3_state_db": ' + json.dumps(custom_abs_db) + '}'
+        )
         cases = [
             ("omitted", json.dumps(base)),
             ("zero", json.dumps({**base, "max_busy_defer_idle_minutes": 0})),
             ("str", json.dumps({**base, "max_busy_defer_idle_minutes": "oops"})),
             ("bool", json.dumps({**base, "max_busy_defer_idle_minutes": True})),
-            ("overflow", '{"enabled": true, "pre_compact_idle_minutes": 25, "max_pre_compact_idle_minutes": 35, "max_busy_defer_idle_minutes": 1e309, "idle_minutes_threshold": 45, "t3_state_db": "/custom/statev2.sqlite"}'),
+            ("overflow", overflow_raw),
         ]
         for label, raw_json in cases:
             p = self.tmp / f"cfg_{label}.json"
@@ -1426,7 +1432,7 @@ class AutoPreCompactTests(unittest.TestCase):
             cfg = common.load_config(p)
             self.assertEqual(cfg["max_busy_defer_idle_minutes"], 40, label)
             self.assertEqual(cfg["idle_minutes_threshold"], 45, label)
-            self.assertEqual(cfg["t3_state_db"], "/custom/statev2.sqlite", label)
+            self.assertEqual(cfg["t3_state_db"], custom_abs_db, label)
 
     def test_worker_sleep_deadline_respects_strict_30s_settle_before_heartbeat(self) -> None:
         """Starting at +11s with strict 30s settle and heartbeat at +31s fires at +30s (not +26s and not +39s)."""
@@ -1548,7 +1554,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "pre_compact_idle_minutes": 25,
                     "max_pre_compact_idle_minutes": 35,
                     "idle_minutes_threshold": 60,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                 }
             ),
@@ -1819,7 +1825,7 @@ class AutoPreCompactTests(unittest.TestCase):
         try:
             with mock.patch.object(worker.subprocess, "run", side_effect=fake_cli):
                 res = worker.dispatch_silent_compact(
-                    Path("/bin/true"),
+                    Path(sys.executable),
                     db_path,
                     "thread-silent-1",
                     "armtoken1234567890",
@@ -1907,7 +1913,7 @@ class AutoPreCompactTests(unittest.TestCase):
             ),
         ):
             res = worker.dispatch_silent_compact(
-                Path("/bin/true"),
+                Path(sys.executable),
                 db_path,
                 "thread-fail-1",
                 "armtok",
@@ -1955,7 +1961,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "pre_compact_idle_minutes": 10,
                     "max_pre_compact_idle_minutes": 20,
                     "silent_auto_pre_compact": False,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                 }
             ),
@@ -2061,7 +2067,7 @@ class AutoPreCompactTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with mock.patch.object(worker.subprocess, "run") as mock_sub:
-                res = worker.dispatch_silent_compact(Path("/bin/true"), db_path, "thread-1", "arm1")
+                res = worker.dispatch_silent_compact(Path(sys.executable), db_path, "thread-1", "arm1")
             self.assertEqual(res.rc, 1, bad_origin)
             self.assertTrue(res.pre_dispatch, bad_origin)
             self.assertEqual(mock_sub.call_count, 0, bad_origin)
@@ -2107,7 +2113,7 @@ class AutoPreCompactTests(unittest.TestCase):
 
         try:
             with mock.patch.object(worker.subprocess, "run", side_effect=fake_cli_302):
-                res_302 = worker.dispatch_silent_compact(Path("/bin/true"), db_path, "thread-1", "arm302")
+                res_302 = worker.dispatch_silent_compact(Path(sys.executable), db_path, "thread-1", "arm302")
         finally:
             t.join(timeout=3.0)
             srv.close()
@@ -2125,7 +2131,7 @@ class AutoPreCompactTests(unittest.TestCase):
             "run",
             return_value=mock.Mock(returncode=2, stdout="", stderr="Bearer super-secret-stderr-leak"),
         ):
-            res_issue = worker.dispatch_silent_compact(Path("/bin/true"), db_path, "thread-1", "armerr")
+            res_issue = worker.dispatch_silent_compact(Path(sys.executable), db_path, "thread-1", "armerr")
         self.assertEqual(res_issue.rc, 1)
         self.assertTrue(res_issue.pre_dispatch)
         self.assertEqual(res_issue.err, "auth_session_issue_failed:rc=2")
@@ -2144,7 +2150,7 @@ class AutoPreCompactTests(unittest.TestCase):
             "run",
             return_value=mock.Mock(returncode=1, stdout="", stderr='Authorization: Bearer cli-leak-777 {"token":"cli-tok-666"}'),
         ):
-            cli_rc, cli_err = worker.dispatch_cli_compact(Path("/bin/true"), db_path, "thread-1")
+            cli_rc, cli_err = worker.dispatch_cli_compact(Path(sys.executable), db_path, "thread-1")
         self.assertEqual(cli_rc, 1)
         self.assertEqual(cli_err, "cli_send_failed:rc=1")
         self.assertNotIn("cli-leak-777", cli_err)
@@ -2176,7 +2182,7 @@ class AutoPreCompactTests(unittest.TestCase):
                 },
             ),
         ):
-            res_rpc_fail = worker.dispatch_silent_compact(Path("/bin/true"), db_path, "thread-1", "armrpc")
+            res_rpc_fail = worker.dispatch_silent_compact(Path(sys.executable), db_path, "thread-1", "armrpc")
         self.assertEqual(res_rpc_fail.rc, 1)
         self.assertEqual(res_rpc_fail.err, "rpc_dispatch_failed:exit=Failure")
         self.assertNotIn("SYNTHETIC-RPC-BODY", res_rpc_fail.err)
@@ -2196,7 +2202,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     return_value={"_tag": "Exit", "requestId": "1", "exit": bad_exit},
                 ),
             ):
-                res_bad = worker.dispatch_silent_compact(Path("/bin/true"), db_path, "thread-1", "armbad")
+                res_bad = worker.dispatch_silent_compact(Path(sys.executable), db_path, "thread-1", "armbad")
             self.assertEqual(res_bad.rc, 1)
             self.assertEqual(res_bad.err, expected_err)
             self.assertNotIn("SYNTHETIC", res_bad.err)
@@ -2245,7 +2251,7 @@ class AutoPreCompactTests(unittest.TestCase):
             mock.patch.object(worker.urllib.request, "build_opener", return_value=fake_opener),
             mock.patch.object(worker, "_ws_rpc_call", side_effect=fake_ws_ok),
         ):
-            res_ok_rev_fail = worker.dispatch_silent_compact(Path("/bin/true"), db_path, "thread-1", "arm1")
+            res_ok_rev_fail = worker.dispatch_silent_compact(Path(sys.executable), db_path, "thread-1", "arm1")
         self.assertEqual(res_ok_rev_fail.rc, 0)
         self.assertEqual(res_ok_rev_fail.revoke_err, "revoke_rc=1")
 
@@ -2267,7 +2273,7 @@ class AutoPreCompactTests(unittest.TestCase):
             mock.patch.object(worker.urllib.request, "build_opener", return_value=fake_opener),
             mock.patch.object(worker, "_ws_rpc_call", side_effect=fake_ws_post_drop),
         ):
-            res_post = worker.dispatch_silent_compact(Path("/bin/true"), db_path, "thread-1", "arm2")
+            res_post = worker.dispatch_silent_compact(Path(sys.executable), db_path, "thread-1", "arm2")
         self.assertEqual(res_post.rc, 1)
         self.assertFalse(res_post.pre_dispatch)
         self.assertIn("revoke_exc:", res_post.revoke_err)
@@ -2286,7 +2292,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "max_pre_compact_idle_minutes": 20,
                     "silent_auto_pre_compact": True,
                     "silent_send_fallback_cli": True,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                 }
             ),
@@ -2348,7 +2354,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "pre_compact_idle_minutes": 12,
                     "max_pre_compact_idle_minutes": 18,
                     "idle_minutes_threshold": 60,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                 }
             ),
@@ -2460,7 +2466,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "defer_on_running_subagents": True,
                     "subagent_defer_min_tokens": 250000,
                     "idle_minutes_threshold": 60,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                 }
             ),
@@ -2551,7 +2557,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "defer_on_running_subagents": True,
                     "subagent_defer_min_tokens": 250000,
                     "idle_minutes_threshold": 60,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": str(self.db),
                 }
             ),
@@ -2698,7 +2704,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "pre_compact_idle_minutes": 25,
                     "max_pre_compact_idle_minutes": 35,
                     "idle_minutes_threshold": 60,
-                    "t3_bin": str(Path("/bin/true")),
+                    "t3_bin": str(Path(sys.executable)),
                     "t3_state_db": "~/.t3/userdata/statev2.sqlite",
                 }
             ),
@@ -2937,7 +2943,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "pre_compact_idle_minutes": 25,
                     "max_pre_compact_idle_minutes": 35,
                     "idle_minutes_threshold": 60,
-                    "t3_bin": str(Path("/bin/true")),
+                    "t3_bin": str(Path(sys.executable)),
                     "t3_state_db": str(pub_db),
                 }
             ),
@@ -3034,7 +3040,7 @@ class AutoPreCompactTests(unittest.TestCase):
                     "pre_compact_idle_minutes": 25,
                     "max_pre_compact_idle_minutes": 35,
                     "idle_minutes_threshold": 60,
-                    "t3_bin": "/bin/true",
+                    "t3_bin": sys.executable,
                     "t3_state_db": "rel_t3/userdata/statev2.sqlite",
                 }
             ),
@@ -3114,11 +3120,11 @@ class AutoPreCompactTests(unittest.TestCase):
             return _mock.MagicMock(returncode=0, stdout="", stderr="")
 
         with _mock.patch.object(worker.subprocess, "run", side_effect=_fake_cli_run):
-            cli_rc, cli_err = worker.dispatch_cli_compact(Path("/bin/true"), custom_db, "thread-custom")
+            cli_rc, cli_err = worker.dispatch_cli_compact(Path(sys.executable), custom_db, "thread-custom")
         self.assertEqual((cli_rc, cli_err), (0, ""))
         self.assertEqual(
             captured_cmds[0],
-            ["/bin/true", "thread", "send", "--base-dir", str(custom_db.parent), "thread-custom", "/compact"],
+            [sys.executable, "thread", "send", "--base-dir", str(custom_db.parent), "thread-custom", "/compact"],
         )
 
         # 13. Regression: conflict cleanup does NOT delete a replacement arm token written concurrently

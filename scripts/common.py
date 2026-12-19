@@ -400,7 +400,7 @@ def resolve_t3_bin(cfg: dict[str, Any]) -> str | None:
 def build_cli_command(bin_path: Path | str, args: list[str]) -> list[str]:
     """Build a subprocess argv list safely handling Windows `.cmd`/`.bat` shims without shell=True."""
     bin_str = str(bin_path)
-    if os.name == "nt" and Path(bin_str).suffix.lower() in {".cmd", ".bat"}:
+    if os.name == "nt" and os.path.splitext(bin_str)[1].lower() in {".cmd", ".bat"}:
         comspec = os.environ.get("COMSPEC") or "cmd.exe"
         return [comspec, "/d", "/c", bin_str, *args]
     return [bin_str, *args]

@@ -1,0 +1,30 @@
+{
+  "cold-cache-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/pre_invocation_hook.py",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/pre_tool_use_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/stop_hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

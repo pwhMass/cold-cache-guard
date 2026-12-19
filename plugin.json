@@ -1,0 +1,6 @@
+{
+  "name": "cold-cache-guard",
+  "displayName": "Cold Cache Guard & Hot Pre-Compactor",
+  "version": "3.0.1",
+  "description": "Full intra-turn & tiered warm-cache auto-compactor for Antigravity threads in T3 Code (235k soft Checkpoint + 258k PreToolUse hard brake + explicit-marker 3s silent /compact & auto-resume, plus 150k/220k/258k idle silent pre-compaction)."
+}

@@ -1,0 +1,43 @@
+{
+  "enabled": true,
+  "min_context_tokens": 150000,
+  "high_context_tokens": 220000,
+  "high_context_idle_minutes": 4,
+  "critical_context_tokens": 258000,
+  "critical_context_idle_seconds": 45,
+  "intra_turn_auto_compact_enabled": true,
+  "intra_turn_soft_tokens": 235000,
+  "intra_turn_hard_tokens": 258000,
+  "intra_turn_compact_delay_seconds": 3,
+  "intra_turn_compact_wait_timeout_seconds": 180,
+  "intra_turn_max_cycles_per_window": 3,
+  "intra_turn_cycle_window_seconds": 1800,
+  "intra_turn_max_hard_denies": 3,
+  "intra_turn_resume_prompt": "[AUTO-COMPACT RESUME] 上下文刚完成自动压缩。请根据压缩摘要与你上一条 Checkpoint 立即继续完成未竟任务，无需重复汇报已完成内容。",
+  "auto_pre_compact_enabled": true,
+  "silent_auto_pre_compact": true,
+  "silent_send_fallback_cli": false,
+  "pre_compact_idle_minutes": 12,
+  "max_pre_compact_idle_minutes": 18,
+  "max_busy_defer_idle_minutes": 50,
+  "defer_on_running_subagents": true,
+  "subagent_defer_min_tokens": 220000,
+  "scheduled_pre_compact_min_idle_minutes": 5,
+  "scheduled_pre_compact_lead_seconds": 120,
+  "idle_minutes_threshold": 60,
+  "bypass_window_seconds": 300,
+  "ignore_subagents": true,
+  "t3_bin": "",
+  "t3_state_db": "~/.t3/userdata/statev2.sqlite",
+  "force_prefixes": [
+    "!force",
+    "/force",
+    "强制继续"
+  ],
+  "exempt_commands": [
+    "/compact",
+    "/handoff",
+    "/clear",
+    "/reset"
+  ]
+}

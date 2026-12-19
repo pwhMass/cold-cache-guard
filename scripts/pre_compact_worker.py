@@ -261,7 +261,9 @@ def _ws_rpc_call(
             on_before_send()
         _ws_send_frame(sock, 0x1, json.dumps(rpc_req, separators=(",", ":")).encode("utf-8"), deadline)
 
+        max_ws_msg_bytes = 16 * 1024 * 1024
         frag_chunks: list[bytes] = []
+        frag_total_bytes = 0
         frag_opcode: int | None = None
         while True:
             fin, opcode, payload = recv_frame()
@@ -279,16 +281,21 @@ def _ws_rpc_call(
                 else:
                     frag_opcode = opcode
                     frag_chunks = [payload]
+                    frag_total_bytes = len(payload)
                     continue
             elif opcode == 0x0:
                 if frag_opcode is None:
                     continue
+                frag_total_bytes += len(payload)
+                if frag_total_bytes > max_ws_msg_bytes:
+                    raise RuntimeError(f"ws_message_too_large:{frag_total_bytes}")
                 frag_chunks.append(payload)
                 if not fin:
                     continue
                 msg_bytes = b"".join(frag_chunks)
                 msg_opcode = frag_opcode
                 frag_chunks = []
+                frag_total_bytes = 0
                 frag_opcode = None
             else:
                 continue
@@ -405,7 +412,13 @@ def _dispatch_t3_ws_message(
                 method="POST",
             )
             with opener.open(ticket_req, timeout=min(_remaining_timeout(deadline), 15.0)) as resp:
-                ticket_obj = json.loads(resp.read().decode("utf-8"))
+                try:
+                    raw_ticket = resp.read(65537)
+                except TypeError:
+                    raw_ticket = resp.read()
+                if len(raw_ticket) > 65536:
+                    raise RuntimeError("ws_ticket_response_too_large")
+                ticket_obj = json.loads(raw_ticket.decode("utf-8"))
             ticket = str(ticket_obj.get("ticket") or "").strip()
             if not ticket:
                 err = "ws_ticket_missing"

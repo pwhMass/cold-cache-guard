@@ -372,35 +372,81 @@ def _common_t3_bin_candidates() -> list[Path]:
 
 
 def resolve_t3_bin(cfg: dict[str, Any]) -> str | None:
+    def _prefer_native_exe(path_str: str) -> str:
+        """On Windows, prefer a sibling `.exe` over `.cmd`/`.bat` shims when present."""
+        if os.name == "nt" and os.path.splitext(path_str)[1].lower() in {".cmd", ".bat"}:
+            sibling_exe = Path(path_str).with_suffix(".exe")
+            if sibling_exe.is_file():
+                return str(sibling_exe)
+        return path_str
+
     configured = str(cfg.get("t3_bin") or "").strip()
     if configured:
         expanded = os.path.expandvars(configured)
         p = Path(expanded).expanduser()
         if _is_executable_file(p):
-            return str(p)
+            return _prefer_native_exe(str(p))
         # Allow bare command name in config (e.g. "t3")
         if p.name == expanded:
             found_cfg = shutil.which(expanded)
             if found_cfg:
-                return found_cfg
+                return _prefer_native_exe(found_cfg)
     env_bin = (os.environ.get("T3_BIN") or "").strip()
     if env_bin:
         p = Path(os.path.expandvars(env_bin)).expanduser()
         if _is_executable_file(p):
-            return str(p)
+            return _prefer_native_exe(str(p))
     found = shutil.which("t3")
     if found:
-        return found
+        return _prefer_native_exe(found)
     for candidate in _common_t3_bin_candidates():
         if _is_executable_file(candidate):
-            return str(candidate)
+            return _prefer_native_exe(str(candidate))
     return None
 
 
+_NPM_CMD_ENTRY_RE = re.compile(
+    r'"%dp0%\\([^"\r\n]+\.(?:js|cjs|mjs))"',
+    re.IGNORECASE,
+)
+_CMD_UNSAFE_CHARS_RE = re.compile(r'[\r\n\x00&|<>^%!"]')
+
+
+def _resolve_npm_cmd_node_argv(bin_str: str) -> list[str] | None:
+    """If `bin_str` is a standard npm `.cmd` shim, return `[node_exe, entry_js]` to bypass cmd.exe."""
+    try:
+        shim_path = Path(bin_str)
+        if not shim_path.is_file() or shim_path.stat().st_size > 16384:
+            return None
+        content = shim_path.read_text(encoding="utf-8", errors="ignore")
+    except (OSError, NotImplementedError):
+        return None
+    m = _NPM_CMD_ENTRY_RE.search(content)
+    if not m:
+        return None
+    entry_rel = m.group(1).replace("\\", os.sep)
+    entry_path = (shim_path.parent / entry_rel).resolve(strict=False)
+    if not entry_path.is_file():
+        return None
+    sibling_node = shim_path.parent / "node.exe"
+    node_bin = str(sibling_node) if sibling_node.is_file() else shutil.which("node")
+    if not node_bin:
+        return None
+    return [node_bin, str(entry_path)]
+
+
 def build_cli_command(bin_path: Path | str, args: list[str]) -> list[str]:
-    """Build a subprocess argv list safely handling Windows `.cmd`/`.bat` shims without shell=True."""
+    """Build a subprocess argv list safely handling Windows `.cmd`/`.bat` shims without shell injection."""
     bin_str = str(bin_path)
     if os.name == "nt" and os.path.splitext(bin_str)[1].lower() in {".cmd", ".bat"}:
+        # 1. Prefer direct node invocation for standard npm `.cmd` shims (no cmd.exe parsing).
+        direct = _resolve_npm_cmd_node_argv(bin_str)
+        if direct is not None:
+            return [*direct, *args]
+        # 2. Fallback to cmd.exe only after rejecting shell metacharacters / control chars.
+        for item in (bin_str, *args):
+            if _CMD_UNSAFE_CHARS_RE.search(item):
+                raise ValueError("unsafe_windows_cmd_argument")
         comspec = os.environ.get("COMSPEC") or "cmd.exe"
         return [comspec, "/d", "/c", bin_str, *args]
     return [bin_str, *args]
@@ -433,8 +479,8 @@ def intra_turn_state_path(conv_id: str, data_dir: Path | None = None) -> Path:
 
 
 @contextlib.contextmanager
-def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
-    """Cross-platform advisory exclusive file lock (fcntl on POSIX, msvcrt on Windows)."""
+def _exclusive_file_lock(lock_path: Path, timeout_s: float = 3.0) -> Iterator[None]:
+    """Cross-platform advisory exclusive file lock (fcntl on POSIX, non-blocking msvcrt with timeout on Windows)."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(str(lock_path), open_flags, 0o600)
@@ -442,15 +488,18 @@ def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
         if os.name == "nt":
             if os.fstat(fd).st_size == 0:
                 os.write(fd, b"\0")
+            deadline = time.monotonic() + max(0.05, float(timeout_s))
             locked = False
-            for _ in range(50):
+            while True:
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     locked = True
                     break
                 except OSError:
-                    time.sleep(0.05)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"lock_timeout:{lock_path}")
+                    time.sleep(0.02)
             try:
                 yield
             finally:
@@ -851,10 +900,18 @@ def _query_next_fresh_scheduled_run_ts_conn(
     return min(candidates) if candidates else None
 
 
+def _sqlite_readonly_uri(db_path: Path) -> str:
+    """Build a read-only SQLite file URI compatible with Linux, macOS, and Windows (including UNC)."""
+    uri = db_path.expanduser().resolve().as_uri()
+    # Standard SQLite rejects `file://server/share/...` (non-empty authority); UNC needs `file:////server/share/...`.
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://"):]
+    return uri + "?mode=ro"
+
+
 def _connect_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
     """Open `db_path` in read-only URI mode safely across Linux, macOS, and Windows."""
-    uri = db_path.expanduser().resolve().as_uri() + "?mode=ro"
-    con = sqlite3.connect(uri, uri=True)
+    con = sqlite3.connect(_sqlite_readonly_uri(db_path), uri=True)
     con.execute("PRAGMA busy_timeout = 2000")
     return con
 

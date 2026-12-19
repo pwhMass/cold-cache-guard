@@ -255,6 +255,8 @@ def _spawn_detached_worker(
             sd_cmd.append(f"--setenv=PATH={env['PATH']}")
         if env.get("T3CODE_HOME"):
             sd_cmd.append(f"--setenv=T3CODE_HOME={env['T3CODE_HOME']}")
+        if env.get("T3_BIN"):
+            sd_cmd.append(f"--setenv=T3_BIN={env['T3_BIN']}")
         sd_cmd.append("--")
         sd_cmd.extend(worker_cmd)
         try:

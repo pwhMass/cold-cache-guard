@@ -45,6 +45,7 @@ from common import (
     inspect_transcript,
     is_exempt_command,
     load_config,
+    load_provider_config,
     query_next_fresh_scheduled_run_ts,
     resolve_t3_bin,
     resolve_t3_state_db,
@@ -686,7 +687,8 @@ def verify_ready_to_compact(
     allow_busy_defer_window: bool = False,
 ) -> tuple[bool, str]:
     """Return `(True, "ok")` only when every safety guard passes."""
-    cfg = load_config(config_path)
+    provider = str(spec.get("provider") or "antigravity")
+    cfg = load_provider_config(config_path, provider=provider)
     if not cfg["enabled"] or not cfg["auto_pre_compact_enabled"]:
         return False, "disabled"
 
@@ -732,7 +734,7 @@ def verify_ready_to_compact(
         # an unsolicited cold-cache compaction.
         return False, f"cache_likely_already_cold:{idle_seconds:.0f}s"
 
-    t_info = inspect_transcript(str(spec.get("transcript_path") or ""))
+    t_info = inspect_transcript(str(spec.get("transcript_path") or ""), provider=provider)
     if t_info is None:
         return False, "transcript_unavailable"
     if t_info["compacted_after_planner"]:
@@ -769,7 +771,7 @@ def verify_ready_to_compact(
     )
     if resolved_db is None:
         return False, "t3_instance_conflict"
-    t3_info = inspect_t3_thread(resolved_db, conv_id, now_ts=now)
+    t3_info = inspect_t3_thread(resolved_db, conv_id, now_ts=now, driver=provider)
     if t3_info is None:
         return False, "t3_thread_not_found"
     if t3_info["thread_id"] != spec.get("thread_id"):
@@ -846,7 +848,8 @@ def run_worker(
     if spec is None or spec.get("arm_token") != token:
         return 0
 
-    cfg = load_config(config_path)
+    provider = str(spec.get("provider") or "antigravity")
+    cfg = load_provider_config(config_path, provider=provider)
     armed_at = float(spec.get("armed_at") or time.time())
     last_planner_ts = float(spec.get("last_planner_ts") or armed_at)
     spec_tokens = int(spec.get("context_tokens") or 0)
@@ -1055,7 +1058,8 @@ def run_worker(
     if not clear_armed_timer(conv_id, data_dir=data_dir, expected_token=token):
         return 0
 
-    cfg = load_config(config_path)
+    provider = str(spec.get("provider") or "antigravity")
+    cfg = load_provider_config(config_path, provider=provider)
     t3_bin = resolve_t3_bin(cfg)
     if t3_bin is None:
         append_log(

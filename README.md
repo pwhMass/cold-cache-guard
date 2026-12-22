@@ -2,7 +2,7 @@
 
 [English Summary](#english-summary) | [核心能力](#核心能力) | [跨平台安装](#跨平台安装linux--wsl--macos--windows) | [配置说明](#配置说明热生效) | [安全与排障](#安全机制与排障)
 
-为 **T3 Code 中的 Antigravity（`agy acp`）** 提供全链路上下文自动压缩与冷缓存保护插件，**零第三方依赖（纯 Python 标准库）**，原生支持 **Linux / WSL、macOS、Windows**。
+为 **T3 Code 中的 Antigravity（`agy acp`）与 Codex（`codex app-server`）** 提供全链路上下文自动压缩与冷缓存保护插件，**零第三方依赖（纯 Python 标准库）**，原生支持 **Linux / WSL、macOS、Windows**。
 
 解决三个核心痛点：
 1. **长回合中途爆上下文 / 撞 >200k 双倍计费区**：不等回合结束，在回合内自动触发软提醒 + 硬闸门 + 3 秒静默 `/compact` 并无缝自动续跑。
@@ -56,9 +56,10 @@ cd cold-cache-guard
 
 - **Linux / WSL**：
   ```bash
-  python3 install.py
-  python3 install.py --check
+  python3 install.py --codex
+  python3 install.py --codex --check
   ```
+  > 仅安装/检测 Codex 侧可使用 `python3 install.py --codex-only`（支持 `--codex-home <dir>` 指定隔离实例的 `CODEX_HOME`）。安装器会无损合并 `hooks.json` 并通过 `codex app-server` 的 `hooks/list` 自动将官方 `trusted_hash` 写入 `config.toml`。
 - **macOS**：
   ```bash
   # 推荐 copy 模式：自动把当前 Python 绝对路径写入 hooks.json，避免 T3 Code.app 精简 PATH 找不到 python3

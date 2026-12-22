@@ -63,6 +63,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "exempt_commands": ["/compact", "/handoff", "/clear", "/reset"],
 }
 
+DEFAULT_CODEX_OVERRIDES: dict[str, Any] = {
+    "min_context_tokens": 120000,
+    "high_context_tokens": 180000,
+    "high_context_idle_minutes": 15,
+    "critical_context_tokens": 220000,
+    "critical_context_idle_seconds": 120,
+    "pre_compact_idle_minutes": 40,
+    "max_pre_compact_idle_minutes": 52,
+    "max_busy_defer_idle_minutes": 55,
+    "idle_minutes_threshold": 60,
+    "defer_on_running_subagents": True,
+    "subagent_defer_min_tokens": 180000,
+    "intra_turn_auto_compact_enabled": False,
+}
+
 SMALL_TAIL_BYTES = 512 * 1024
 LARGE_TAIL_BYTES = 4 * 1024 * 1024
 CHECKPOINT_RESUME_MARKER = "[AUTO-COMPACT CHECKPOINT]"
@@ -81,104 +96,152 @@ ACTIVE_RUN_STATUSES = frozenset({"preparing", "queued", "starting", "running", "
 ACTIVE_SUBAGENT_STATUSES = frozenset({"pending", "running", "waiting"})
 
 
+def _apply_config_overrides(
+    cfg: dict[str, Any],
+    raw: dict[str, Any],
+    *,
+    config_path: Path,
+) -> dict[str, Any]:
+    for bkey in ("enabled", "auto_pre_compact_enabled", "ignore_subagents"):
+        if bkey in raw:
+            cfg[bkey] = bool(raw[bkey])
+    for strict_bkey in (
+        "silent_auto_pre_compact",
+        "silent_send_fallback_cli",
+        "defer_on_running_subagents",
+        "intra_turn_auto_compact_enabled",
+    ):
+        if strict_bkey in raw and isinstance(raw[strict_bkey], bool):
+            cfg[strict_bkey] = raw[strict_bkey]
+    valid_busy_defer_configured = False
+    for ikey, minimum in (
+        ("min_context_tokens", 1000),
+        ("pre_compact_idle_minutes", 1),
+        ("max_pre_compact_idle_minutes", 2),
+        ("max_busy_defer_idle_minutes", 2),
+        ("scheduled_pre_compact_min_idle_minutes", 1),
+        ("scheduled_pre_compact_lead_seconds", 0),
+        ("idle_minutes_threshold", 1),
+        ("bypass_window_seconds", 5),
+        ("intra_turn_soft_tokens", 10000),
+        ("intra_turn_hard_tokens", 10000),
+        ("intra_turn_compact_delay_seconds", 1),
+        ("intra_turn_compact_wait_timeout_seconds", 15),
+        ("intra_turn_max_cycles_per_window", 1),
+        ("intra_turn_cycle_window_seconds", 60),
+        ("intra_turn_max_hard_denies", 1),
+    ):
+        if ikey in raw:
+            raw_val = raw[ikey]
+            if isinstance(raw_val, bool):
+                continue
+            try:
+                val = int(raw_val)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if val >= minimum:
+                cfg[ikey] = val
+                if ikey == "max_busy_defer_idle_minutes":
+                    valid_busy_defer_configured = True
+    for ikey, pos_minimum in (
+        ("high_context_tokens", 1000),
+        ("high_context_idle_minutes", 1),
+        ("critical_context_tokens", 1000),
+        ("critical_context_idle_seconds", 5),
+        ("subagent_defer_min_tokens", 1000),
+    ):
+        if ikey in raw:
+            raw_val = raw[ikey]
+            if isinstance(raw_val, bool):
+                continue
+            try:
+                val = int(raw_val)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if val == 0 or val >= pos_minimum:
+                cfg[ikey] = val
+    if cfg["max_pre_compact_idle_minutes"] <= cfg["pre_compact_idle_minutes"]:
+        cfg["max_pre_compact_idle_minutes"] = cfg["pre_compact_idle_minutes"] + 5
+    if not valid_busy_defer_configured:
+        if cfg["idle_minutes_threshold"] > cfg["max_pre_compact_idle_minutes"]:
+            cfg["max_busy_defer_idle_minutes"] = max(
+                cfg["max_pre_compact_idle_minutes"],
+                min(
+                    DEFAULT_CONFIG["max_busy_defer_idle_minutes"],
+                    cfg["idle_minutes_threshold"] - 5,
+                ),
+            )
+        else:
+            cfg["max_busy_defer_idle_minutes"] = cfg["max_pre_compact_idle_minutes"]
+    if cfg["max_busy_defer_idle_minutes"] < cfg["max_pre_compact_idle_minutes"]:
+        cfg["max_busy_defer_idle_minutes"] = cfg["max_pre_compact_idle_minutes"]
+    for skey in ("t3_bin", "t3_state_db", "intra_turn_resume_prompt"):
+        val = raw.get(skey)
+        if isinstance(val, str) and val.strip():
+            cleaned = val.strip()
+            if skey == "t3_state_db" and cleaned != DEFAULT_CONFIG["t3_state_db"]:
+                expanded = Path(cleaned).expanduser()
+                if not expanded.is_absolute():
+                    base_parent = config_path.expanduser().resolve(strict=False).parent
+                    cleaned = str((base_parent / expanded).resolve(strict=False))
+            cfg[skey] = cleaned
+    if cfg["intra_turn_hard_tokens"] < cfg["intra_turn_soft_tokens"]:
+        cfg["intra_turn_hard_tokens"] = cfg["intra_turn_soft_tokens"]
+    for lkey in ("force_prefixes", "exempt_commands"):
+        val = raw.get(lkey)
+        if isinstance(val, list):
+            cfg[lkey] = [str(x).strip() for x in val if str(x).strip()]
+    return cfg
+
+
 def load_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
     cfg = dict(DEFAULT_CONFIG)
     try:
         if config_path.is_file():
             raw = json.loads(config_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                for bkey in ("enabled", "auto_pre_compact_enabled", "ignore_subagents"):
-                    if bkey in raw:
-                        cfg[bkey] = bool(raw[bkey])
-                for strict_bkey in (
-                    "silent_auto_pre_compact",
-                    "silent_send_fallback_cli",
-                    "defer_on_running_subagents",
-                    "intra_turn_auto_compact_enabled",
-                ):
-                    if strict_bkey in raw and isinstance(raw[strict_bkey], bool):
-                        cfg[strict_bkey] = raw[strict_bkey]
-                valid_busy_defer_configured = False
-                for ikey, minimum in (
-                    ("min_context_tokens", 1000),
-                    ("pre_compact_idle_minutes", 1),
-                    ("max_pre_compact_idle_minutes", 2),
-                    ("max_busy_defer_idle_minutes", 2),
-                    ("scheduled_pre_compact_min_idle_minutes", 1),
-                    ("scheduled_pre_compact_lead_seconds", 0),
-                    ("idle_minutes_threshold", 1),
-                    ("bypass_window_seconds", 5),
-                    ("intra_turn_soft_tokens", 10000),
-                    ("intra_turn_hard_tokens", 10000),
-                    ("intra_turn_compact_delay_seconds", 1),
-                    ("intra_turn_compact_wait_timeout_seconds", 15),
-                    ("intra_turn_max_cycles_per_window", 1),
-                    ("intra_turn_cycle_window_seconds", 60),
-                    ("intra_turn_max_hard_denies", 1),
-                ):
-                    if ikey in raw:
-                        raw_val = raw[ikey]
-                        if isinstance(raw_val, bool):
-                            continue
-                        try:
-                            val = int(raw_val)
-                        except (TypeError, ValueError, OverflowError):
-                            continue
-                        if val >= minimum:
-                            cfg[ikey] = val
-                            if ikey == "max_busy_defer_idle_minutes":
-                                valid_busy_defer_configured = True
-                for ikey, pos_minimum in (
-                    ("high_context_tokens", 1000),
-                    ("high_context_idle_minutes", 1),
-                    ("critical_context_tokens", 1000),
-                    ("critical_context_idle_seconds", 5),
-                    ("subagent_defer_min_tokens", 1000),
-                ):
-                    if ikey in raw:
-                        raw_val = raw[ikey]
-                        if isinstance(raw_val, bool):
-                            continue
-                        try:
-                            val = int(raw_val)
-                        except (TypeError, ValueError, OverflowError):
-                            continue
-                        if val == 0 or val >= pos_minimum:
-                            cfg[ikey] = val
-                if cfg["max_pre_compact_idle_minutes"] <= cfg["pre_compact_idle_minutes"]:
-                    cfg["max_pre_compact_idle_minutes"] = cfg["pre_compact_idle_minutes"] + 5
-                if not valid_busy_defer_configured:
-                    if cfg["idle_minutes_threshold"] > cfg["max_pre_compact_idle_minutes"]:
-                        cfg["max_busy_defer_idle_minutes"] = max(
-                            cfg["max_pre_compact_idle_minutes"],
-                            min(
-                                DEFAULT_CONFIG["max_busy_defer_idle_minutes"],
-                                cfg["idle_minutes_threshold"] - 5,
-                            ),
-                        )
-                    else:
-                        cfg["max_busy_defer_idle_minutes"] = cfg["max_pre_compact_idle_minutes"]
-                if cfg["max_busy_defer_idle_minutes"] < cfg["max_pre_compact_idle_minutes"]:
-                    cfg["max_busy_defer_idle_minutes"] = cfg["max_pre_compact_idle_minutes"]
-                for skey in ("t3_bin", "t3_state_db", "intra_turn_resume_prompt"):
-                    val = raw.get(skey)
-                    if isinstance(val, str) and val.strip():
-                        cleaned = val.strip()
-                        if skey == "t3_state_db" and cleaned != DEFAULT_CONFIG["t3_state_db"]:
-                            expanded = Path(cleaned).expanduser()
-                            if not expanded.is_absolute():
-                                base_parent = config_path.expanduser().resolve(strict=False).parent
-                                cleaned = str((base_parent / expanded).resolve(strict=False))
-                        cfg[skey] = cleaned
-                if cfg["intra_turn_hard_tokens"] < cfg["intra_turn_soft_tokens"]:
-                    cfg["intra_turn_hard_tokens"] = cfg["intra_turn_soft_tokens"]
-                for lkey in ("force_prefixes", "exempt_commands"):
-                    val = raw.get(lkey)
-                    if isinstance(val, list):
-                        cfg[lkey] = [str(x).strip() for x in val if str(x).strip()]
+                _apply_config_overrides(cfg, raw, config_path=config_path)
     except Exception:  # noqa: BLE001
         pass
     return cfg
+
+
+def load_provider_config(
+    config_path: Path = CONFIG_PATH,
+    provider: str = "antigravity",
+) -> dict[str, Any]:
+    """Load config for `provider` (`antigravity` or `codex`), applying provider overrides."""
+    cfg = load_config(config_path)
+    if provider != "codex":
+        return cfg
+
+    # Start from top-level shared settings (t3_bin, t3_state_db, bypass_window_seconds, etc.),
+    # layer Codex empirical defaults, then apply any explicit `raw["codex"]` overrides.
+    codex_cfg = dict(cfg)
+    _apply_config_overrides(codex_cfg, DEFAULT_CODEX_OVERRIDES, config_path=config_path)
+    try:
+        if config_path.is_file():
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                sub = raw.get("codex")
+                if isinstance(sub, dict):
+                    _apply_config_overrides(codex_cfg, sub, config_path=config_path)
+                # Global enabled=false disables all providers unless explicitly overridden.
+                if raw.get("enabled") is False and not (isinstance(sub, dict) and "enabled" in sub):
+                    codex_cfg["enabled"] = False
+    except Exception:  # noqa: BLE001
+        pass
+    return codex_cfg
+
+
+def codex_data_dir() -> Path:
+    """Return writable per-user state directory for Codex hooks and workers."""
+    data_dir = os.environ.get("PLUGIN_DATA", "").strip()
+    if data_dir:
+        return Path(data_dir).expanduser()
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    base = Path(codex_home).expanduser() if codex_home else (Path.home() / ".codex")
+    return base / ".cold-cache-guard-state"
 
 
 def _infer_t3_db_from_path(raw_path: str | Path | None) -> Path | None:
@@ -213,21 +276,27 @@ def resolve_t3_state_db(
     data_dir: str | Path | None = None,
     spec_db: str | Path | None = None,
     db_path: Path | None = None,
+    codex_home: str | Path | None = None,
 ) -> Path | None:
     """Resolve the active T3 instance's `statev2.sqlite` fail-closed.
 
     Returns `None` if authoritative instance hints conflict (e.g. a secondary-instance
-    transcript paired with a stale primary-instance `spec_db` or `data_dir`). Never falls
-    back to another instance when an instance identity has been determined.
+    transcript paired with a stale primary-instance `spec_db` or `data_dir`, or a
+    conflicting `T3CODE_HOME` vs explicit `t3_state_db`). Never falls back to the
+    primary `~/.t3` instance when an isolated `CODEX_HOME` has no matching T3 instance.
     """
     if db_path is not None:
         return _norm_db_path(Path(db_path))
 
+    default_t3_db = _norm_db_path(Path(DEFAULT_CONFIG["t3_state_db"]))
     configured_raw = str(cfg.get("t3_state_db") or DEFAULT_CONFIG["t3_state_db"]).strip()
-    explicit_cfg_db = (
-        _norm_db_path(Path(configured_raw))
-        if configured_raw and configured_raw != DEFAULT_CONFIG["t3_state_db"]
-        else None
+    configured_norm = _norm_db_path(Path(configured_raw)) if configured_raw else None
+    is_explicit_cfg = bool(configured_raw and configured_raw != DEFAULT_CONFIG["t3_state_db"])
+    explicit_main_cfg_db = (
+        configured_norm if (is_explicit_cfg and configured_norm == default_t3_db) else None
+    )
+    explicit_custom_cfg_db = (
+        configured_norm if (is_explicit_cfg and configured_norm != default_t3_db) else None
     )
 
     inferred_tx = _infer_t3_db_from_path(transcript_path)
@@ -238,19 +307,32 @@ def resolve_t3_state_db(
         if isinstance(spec_db, (str, Path)) and str(spec_db).strip()
         else None
     )
+    t3_home_raw = (os.environ.get("T3CODE_HOME") or "").strip()
+    t3_home_db = (
+        _norm_db_path(Path(t3_home_raw) / "userdata" / "statev2.sqlite")
+        if t3_home_raw
+        else None
+    )
+    isolated_t3_home_db = (
+        t3_home_db if (t3_home_db is not None and t3_home_db != default_t3_db) else None
+    )
 
-    # Validate ALL independent instance hints before applying precedence; fail closed on any conflict.
-    identified: list[Path] = [
+    # Validate independent instance hints before applying precedence; fail closed on any conflict.
+    # - An explicit custom (non-main) cfg["t3_state_db"] override takes precedence over T3CODE_HOME
+    #   when path/spec hints do not identify a conflicting instance, and fails closed if they do.
+    # - An explicit main DB path in cfg["t3_state_db"] conflicts with an isolated T3CODE_HOME.
+    path_and_spec_hints: list[Path] = [
         _norm_db_path(p)
-        for p in (
-            inferred_tx,
-            inferred_data,
-            inferred_env_data,
-            spec_candidate,
-            explicit_cfg_db,
-        )
+        for p in (inferred_tx, inferred_data, inferred_env_data, spec_candidate)
         if p is not None
     ]
+    if explicit_custom_cfg_db is not None:
+        identified = [*path_and_spec_hints, explicit_custom_cfg_db]
+    else:
+        identified = [
+            *path_and_spec_hints,
+            *(p for p in (explicit_main_cfg_db, isolated_t3_home_db) if p is not None),
+        ]
     if identified:
         first_norm = identified[0]
         for other in identified[1:]:
@@ -258,9 +340,27 @@ def resolve_t3_state_db(
                 return None
         return first_norm
 
-    t3_home = (os.environ.get("T3CODE_HOME") or "").strip()
-    if t3_home:
-        return _norm_db_path(Path(t3_home) / "userdata" / "statev2.sqlite")
+    if t3_home_db is not None:
+        return t3_home_db
+
+    # For isolated CODEX_HOME (not the default `~/.codex`), never silently fall back
+    # to the primary `~/.t3` database unless a sibling `<codex_home_parent>/.t3` exists.
+    effective_codex_home = (
+        _norm_db_path(Path(codex_home))
+        if codex_home is not None and str(codex_home).strip()
+        else (
+            _norm_db_path(Path(os.environ["CODEX_HOME"].strip()))
+            if (os.environ.get("CODEX_HOME") or "").strip()
+            else None
+        )
+    )
+    default_codex_home = _norm_db_path(Path.home() / ".codex")
+    if effective_codex_home is not None and effective_codex_home != default_codex_home:
+        sibling_db = _norm_db_path(effective_codex_home.parent / ".t3" / "userdata" / "statev2.sqlite")
+        if sibling_db.is_file():
+            return sibling_db
+        return None
+
     return _norm_db_path(Path(configured_raw or DEFAULT_CONFIG["t3_state_db"]))
 
 
@@ -813,7 +913,206 @@ def _find_last_planner_with_usage(steps: list[dict[str, Any]]) -> int | None:
     return None
 
 
-def inspect_transcript(transcript_path: str) -> dict[str, Any] | None:
+def read_codex_session_meta(transcript_path: str) -> dict[str, Any]:
+    """Read the `session_meta` header from the beginning of a Codex rollout JSONL."""
+    p = Path(transcript_path).expanduser()
+    if not p.is_file():
+        return {}
+    max_line_bytes = 2 * 1024 * 1024
+    try:
+        with p.open("rb") as f:
+            for _ in range(12):
+                raw_line = f.readline(max_line_bytes)
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "session_meta":
+                    payload = obj.get("payload")
+                    if isinstance(payload, dict):
+                        return payload
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _codex_usage_signature(info: dict[str, Any]) -> tuple[int, int, int, int] | None:
+    last_usage = info.get("last_token_usage")
+    if not isinstance(last_usage, dict):
+        return None
+    last_in = int(last_usage.get("input_tokens") or 0)
+    last_out = int(last_usage.get("output_tokens") or 0)
+    if last_in <= 0:
+        return None
+    total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
+    tot_in = int(total_usage.get("input_tokens") or 0)
+    tot_out = int(total_usage.get("output_tokens") or 0)
+    if tot_in > 0 or tot_out > 0:
+        return (tot_in, tot_out, last_in, last_out)
+    return (0, 0, last_in, last_out)
+
+
+def _find_last_codex_token_count(steps: list[dict[str, Any]]) -> tuple[int, int, bool] | None:
+    """Return `(anchor_idx, last_idx, anchor_bounded)` for the latest distinct model usage.
+
+    Codex re-emits `token_count` on rate-limit refreshes with unchanged usage (even
+    after a `compacted` record or `user_message`). Anchoring idle time to `anchor_idx`
+    (the earliest emission of that exact usage signature) prevents later rate-limit
+    refreshes from resetting the idle clock or hiding an intervening compaction.
+    `anchor_bounded` is True only when an earlier distinct usage signature was
+    observed within `steps`, signalling that no larger scan is needed.
+    """
+    last_idx: int | None = None
+    last_sig: tuple[int, int, int, int] | None = None
+    for idx in range(len(steps) - 1, -1, -1):
+        st = steps[idx]
+        if st.get("type") != "event_msg":
+            continue
+        payload = st.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+            continue
+        info = payload.get("info")
+        if not isinstance(info, dict):
+            continue
+        sig = _codex_usage_signature(info)
+        if sig is None:
+            continue
+        last_idx = idx
+        last_sig = sig
+        break
+
+    if last_idx is None or last_sig is None:
+        return None
+
+    anchor_idx = last_idx
+    anchor_bounded = False
+    for idx in range(last_idx - 1, -1, -1):
+        st = steps[idx]
+        if st.get("type") != "event_msg":
+            continue
+        payload = st.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("type") or "").lower() != "token_count":
+            continue
+        info = payload.get("info")
+        if not isinstance(info, dict):
+            continue
+        sig = _codex_usage_signature(info)
+        if sig == last_sig:
+            anchor_idx = idx
+        elif sig is not None:
+            anchor_bounded = True
+            break
+
+    return anchor_idx, last_idx, anchor_bounded
+
+
+def _read_codex_key_events(path: Path) -> list[dict[str, Any]]:
+    """Fast streaming scan of a full Codex rollout keeping only token_count, compacted, and user_message events."""
+    steps: list[dict[str, Any]] = []
+    markers = (b'"token_count"', b'"compacted"', b'"user_message"', b"compact")
+    try:
+        with path.open("rb") as f:
+            for raw in f:
+                if not any(m in raw for m in markers):
+                    continue
+                try:
+                    obj = json.loads(raw.decode("utf-8", errors="replace"))
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(obj, dict):
+                    steps.append(obj)
+    except OSError:
+        return []
+    return steps
+
+
+def inspect_codex_transcript(transcript_path: str) -> dict[str, Any] | None:
+    """Inspect a Codex rollout JSONL file and return normalized transcript state."""
+    p = Path(transcript_path).expanduser()
+    if not p.is_file():
+        return None
+
+    file_size = p.stat().st_size
+    steps = _read_tail_steps(p, SMALL_TAIL_BYTES)
+    found = _find_last_codex_token_count(steps)
+    if (found is None or not found[2]) and file_size > SMALL_TAIL_BYTES:
+        steps = _read_tail_steps(p, LARGE_TAIL_BYTES)
+        found = _find_last_codex_token_count(steps)
+    if (found is None or not found[2]) and file_size > LARGE_TAIL_BYTES:
+        steps = _read_codex_key_events(p)
+        found = _find_last_codex_token_count(steps)
+    if found is None:
+        return None
+
+    anchor_idx, last_idx, _ = found
+    tc_event = steps[anchor_idx]
+    ts_raw = tc_event.get("timestamp")
+    last_ts = parse_iso_timestamp(ts_raw)
+    if last_ts is None:
+        return None
+
+    info = tc_event["payload"]["info"]
+    last_usage = info["last_token_usage"]
+    total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
+
+    # In Codex rollout JSONL, `input_tokens` already includes `cached_input_tokens`.
+    input_tokens = int(last_usage.get("input_tokens") or 0)
+    output_tokens = int(last_usage.get("output_tokens") or 0)
+    total_tokens = int(last_usage.get("total_tokens") or 0)
+    context_tokens = max(input_tokens + output_tokens, total_tokens)
+
+    tot_in = int(total_usage.get("input_tokens") or 0)
+    tot_out = int(total_usage.get("output_tokens") or 0)
+    step_anchor = f"{ts_raw}:{tot_in}:{tot_out}"
+
+    # Check events after `anchor_idx` (note: rate-limit refreshes between anchor_idx and
+    # last_idx carry no user_message/compacted because `_find_last_codex_token_count`
+    # stops walking back across those boundaries).
+    trailing = steps[anchor_idx + 1 :]
+    has_explicit_user = False
+    compacted_after = False
+    last_user_content = ""
+    for st in trailing:
+        st_type = str(st.get("type") or "")
+        st_type_l = st_type.lower()
+        payload = st.get("payload")
+        if st_type_l == "compacted":
+            compacted_after = True
+            continue
+        if st_type == "event_msg" and isinstance(payload, dict):
+            pt = str(payload.get("type") or "").lower()
+            if "compact" in pt:
+                compacted_after = True
+            elif pt == "user_message":
+                has_explicit_user = True
+                last_user_content = str(payload.get("message") or payload.get("text") or "")
+
+    return {
+        "has_explicit_user_after_planner": has_explicit_user,
+        "compacted_after_planner": compacted_after,
+        "context_tokens": context_tokens,
+        "last_planner_ts": last_ts,
+        "last_planner_step_index": step_anchor,
+        "last_planner_content": "",
+        "last_user_content": last_user_content,
+    }
+
+
+def inspect_transcript(
+    transcript_path: str,
+    *,
+    provider: str = "antigravity",
+) -> dict[str, Any] | None:
+    if provider == "codex":
+        return inspect_codex_transcript(transcript_path)
+
     p = Path(transcript_path).expanduser()
     if not p.is_file():
         return None
@@ -944,8 +1243,9 @@ def inspect_t3_thread(
     conversation_id: str,
     *,
     now_ts: float | None = None,
+    driver: str = "antigravity",
 ) -> dict[str, Any] | None:
-    """Read-only lookup of a T3 Antigravity thread by native AGY conversationId.
+    """Read-only lookup of a T3 provider thread (`antigravity` or `codex`) by native ID.
 
     Returns dict describing thread eligibility and live state, or None if not found.
     """
@@ -961,11 +1261,11 @@ def inspect_t3_thread(
             """
             SELECT provider_thread_id, thread_id, owner_node_id, first_run_ordinal, last_run_ordinal, payload_json
             FROM orchestration_v2_projection_provider_threads
-            WHERE driver = 'antigravity' AND payload_json LIKE ?
+            WHERE driver = ? AND payload_json LIKE ?
             ORDER BY (last_run_ordinal IS NULL) ASC, updated_at DESC
             LIMIT 8
             """,
-            (f"%{conversation_id}%",),
+            (driver, f"%{conversation_id}%"),
         ).fetchall()
 
         matched_pt = None

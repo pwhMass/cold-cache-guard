@@ -39,5 +39,22 @@
     "/handoff",
     "/clear",
     "/reset"
-  ]
+  ],
+  "codex": {
+    "enabled": true,
+    "min_context_tokens": 120000,
+    "high_context_tokens": 180000,
+    "high_context_idle_minutes": 15,
+    "critical_context_tokens": 220000,
+    "critical_context_idle_seconds": 120,
+    "pre_compact_idle_minutes": 40,
+    "max_pre_compact_idle_minutes": 52,
+    "max_busy_defer_idle_minutes": 55,
+    "idle_minutes_threshold": 60,
+    "auto_pre_compact_enabled": true,
+    "silent_auto_pre_compact": true,
+    "defer_on_running_subagents": true,
+    "subagent_defer_min_tokens": 180000,
+    "intra_turn_auto_compact_enabled": false
+  }
 }

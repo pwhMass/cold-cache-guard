@@ -1,7 +1,7 @@
 {
   "enabled": true,
   "min_context_tokens": 150000,
-  "high_context_tokens": 220000,
+  "high_context_tokens": 195000,
   "high_context_idle_minutes": 4,
   "critical_context_tokens": 258000,
   "critical_context_idle_seconds": 45,
@@ -21,7 +21,7 @@
   "max_pre_compact_idle_minutes": 18,
   "max_busy_defer_idle_minutes": 50,
   "defer_on_running_subagents": true,
-  "subagent_defer_min_tokens": 220000,
+  "subagent_defer_min_tokens": 195000,
   "scheduled_pre_compact_min_idle_minutes": 5,
   "scheduled_pre_compact_lead_seconds": 120,
   "idle_minutes_threshold": 60,

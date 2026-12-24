@@ -36,6 +36,7 @@ from common import (
     CONFIG_PATH,
     append_log,
     build_cli_command,
+    can_compact_with_delegates,
     clear_armed_timer,
     clear_intra_turn_pending,
     effective_arm_min_tokens,
@@ -617,6 +618,9 @@ def wait_for_compaction_complete(
             progress["compacted"]
             and new_run_appeared
             and message_id == expected_id
+            # Let delivery settle. A new wakeup run supersedes this resume.
+            and not t3_info.get("pending_delivery_provider_subagents")
+            and not t3_info.get("claimed_delivery_subagents")
             and not t3_info.get("has_active_provider_run", t3_info["has_active_run"])
             and t3_info.get("latest_provider_run_status", t3_info["latest_run_status"]) == "completed"
         ):
@@ -819,7 +823,9 @@ def verify_ready_to_compact(
         return False, "pending_runtime_request"
     if t3_info.get("pending_merge_back_transfers", 0) > 0:
         return False, "pending_merge_back_transfer"
-    if t3_info.get("active_provider_subagents", t3_info["active_subagents"]) > 0:
+    if t3_info.get("active_provider_subagents", t3_info["active_subagents"]) > 0 and not (
+        can_compact_with_delegates(cfg, t3_info, t_info["context_tokens"], provider=provider)
+    ):
         return False, "active_subagents"
     latest_pt_user = t3_info.get("latest_provider_user_text", t3_info["latest_user_text"])
     if latest_pt_user and is_exempt_command(latest_pt_user, cfg):

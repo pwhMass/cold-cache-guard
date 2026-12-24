@@ -24,6 +24,7 @@ from common import (
     CONFIG_PATH,
     append_log,
     atomic_write_json,
+    can_compact_with_delegates,
     clear_armed_timer,
     clear_intra_turn_pending,
     extract_user_text,
@@ -150,20 +151,6 @@ def _evaluate_intra_turn_soft_trigger(
             data_dir=data_dir,
         )
 
-    # Defer while Antigravity background tasks or native subagents are still active in
-    # this turn: AGY will reactively wake the model in the same turn instead of ending
-    # at Stop(fullyIdle=True), which would leak a dangling [AUTO-COMPACT CHECKPOINT].
-    active_bg_tasks = int(info.get("active_background_tasks") or 0)
-    active_native_subs = int(info.get("active_native_subagents") or 0)
-    if active_bg_tasks > 0 or active_native_subs > 0:
-        reasons = []
-        if active_bg_tasks > 0:
-            reasons.append(f"background_tasks({active_bg_tasks})")
-        if active_native_subs > 0:
-            reasons.append(f"native_subagents({active_native_subs})")
-        _log_defer(",".join(reasons))
-        return {}
-
     if resolve_t3_bin(cfg) is None:
         return {}
     resolved_db = resolve_t3_state_db(
@@ -185,9 +172,35 @@ def _evaluate_intra_turn_soft_trigger(
         return {}
     if t3_info["is_subagent"] or t3_info["pending_runtime_requests"] > 0:
         return {}
+    if t3_info.get("pending_merge_back_transfers") or t3_info.get("active_side_subagents"):
+        return {}
     if t3_info.get("has_queued_run"):
         _log_defer("queued_run", str(t3_info.get("thread_id") or ""))
         return {}
+    # Defer while Antigravity background tasks or native subagents are still active in
+    # this turn: AGY will reactively wake the model in the same turn instead of ending
+    # at Stop(fullyIdle=True), which would leak a dangling [AUTO-COMPACT CHECKPOINT].
+    def _drain_native_work() -> dict[str, Any]:
+        if context_tokens < cfg["intra_turn_hard_tokens"] or state.get("drain_requested"):
+            return {}
+        update_intra_turn_state(conv_id, lambda st: {**st, "drain_requested": True}, data_dir=data_dir)
+        msg = (
+            "上下文已达到压缩硬阈值。请暂停派发新的原生子代理和后台命令，"
+            "只处理现有任务的回报和收尾。不要取消任务或输出压缩标记，等系统通知再压缩。"
+        )
+        return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
+
+    active_bg_tasks = int(info.get("active_background_tasks") or 0)
+    active_native_subs = int(info.get("active_native_subagents") or 0)
+    if active_bg_tasks > 0 or active_native_subs > 0:
+        reasons = []
+        if active_bg_tasks > 0:
+            reasons.append(f"background_tasks({active_bg_tasks})")
+        if active_native_subs > 0:
+            reasons.append(f"native_subagents({active_native_subs})")
+        _log_defer(",".join(reasons))
+        return _drain_native_work()
+
     running_provider_subs = t3_info.get(
         "running_app_owned_provider_subagents",
         t3_info.get("running_app_owned_subagents", t3_info.get("running_subagents", 0)),
@@ -200,7 +213,11 @@ def _evaluate_intra_turn_soft_trigger(
         "pending_delivery_provider_subagents",
         t3_info.get("pending_delivery_subagents", 0),
     )
-    if running_provider_subs > 0 or running_native_subs > 0 or pending_deliv_subs > 0:
+    concurrent = can_compact_with_delegates(cfg, t3_info, context_tokens)
+    if running_native_subs:
+        _log_defer("native_subagents", t3_info["thread_id"])
+        return _drain_native_work()
+    if pending_deliv_subs or (running_provider_subs and not concurrent):
         _log_defer("running_subagents", str(t3_info.get("thread_id") or ""))
         return {}
 
@@ -234,6 +251,8 @@ def _evaluate_intra_turn_soft_trigger(
         "用 5–10 行列出已完成事项、已改文件路径与下一步精确动作并立即结束本轮；"
         f"约 {delay_s} 秒后系统将自动静默 `/compact` 并无缝续跑。"
     )
+    if concurrent:
+        msg += "\nT3 子代理会继续运行。请在交接中记录未完成的委托，压缩后接收结果，不要重复派发。"
     return {
         "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
     }

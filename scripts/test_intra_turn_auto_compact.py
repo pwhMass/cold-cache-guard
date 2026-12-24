@@ -364,6 +364,17 @@ class IntraTurnAutoCompactTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(reason, "compacted")
 
+        # A child finishing during /compact must get its delivery opportunity first.
+        info = common.inspect_t3_thread(self.db_path, "conv-1")
+        with mock.patch.object(worker, "inspect_t3_thread", side_effect=[
+            dict(info, pending_delivery_provider_subagents=1),
+            dict(info, claimed_delivery_subagents=1),
+            dict(info, latest_provider_run_ordinal=6, latest_provider_user_trigger="delegated_completion"),
+        ]), mock.patch.object(worker.time, "sleep") as sleep:
+            self.assertEqual(worker.wait_for_compaction_complete(spec, self.db_path, cfg),
+                             (False, "unexpected_run"))
+            self.assertEqual(sleep.call_count, 2)
+
         # Verify _handle_auto_resume dispatches continuation and records cycle completion.
         with mock.patch.object(
             worker,
@@ -862,6 +873,98 @@ class IntraTurnAutoCompactTests(unittest.TestCase):
             db_path=self.db_path,
         )
         self.assertIn("injectSteps", res)
+
+    def test_t3_delegate_outlives_checkpoint_and_delivery_blocks_dispatch(self):
+        create_mock_t3_db(self.db_path, run_ordinal=4, active_subagent=True)
+        payload = dict(conversationId="conv-1", invocationNum=2, fullyIdle=True,
+                       transcriptPath=str(self.transcript))
+        opts = dict(config_path=self.cfg, data_dir=self.data_dir, db_path=self.db_path)
+        cfg = common.load_config(self.cfg)
+        info = common.inspect_t3_thread(self.db_path, "conv-1")
+        self.assertFalse(common.can_compact_with_delegates(cfg, info, 214999))
+        self.assertFalse(common.can_compact_with_delegates(cfg, info, 260000, provider="codex"))
+        self.assertTrue(common.can_compact_with_delegates(cfg, info, 215000))
+        write_transcript(self.transcript, [self._planner_step(30, 215000)])
+        response = pre_hook.evaluate_pre_invocation(payload, now_ts=self.t0, **opts)
+        self.assertIn("不要重复派发", response["injectSteps"][0]["systemMessage"]["systemMessage"])
+        write_transcript(self.transcript, [
+            self._planner_step(31, 216000, content=common.CHECKPOINT_RESUME_MARKER)])
+        spec = stop_hook.should_arm_pre_compact(payload, now_ts=self.t0 + 1, **opts)
+        self.assertTrue(spec["auto_resume"])
+        self.assertIn("sub-1", spec["resume_prompt"])
+        self.assertFalse(spec["armed_with_running_subagents"])
+        common.write_armed_timer("conv-1", spec, data_dir=self.data_dir)
+        self.assertEqual(worker.verify_ready_to_compact(spec, now_ts=self.t0 + 4, **opts),
+                         (True, "ok_intra_turn_checkpoint"))
+        con = sqlite3.connect(self.db_path)
+        self.addCleanup(con.close)
+        for status, delivery, origin in [
+            ("completed", "pending", "app_owned"), ("completed", "claimed", "app_owned"),
+            ("running", None, "provider_native"),
+        ]:
+            con.execute("UPDATE orchestration_v2_projection_subagents SET status=?, "
+                        "completion_delivery_state=?, origin=?", (status, delivery, origin))
+            con.commit()
+            self.assertEqual(worker.verify_ready_to_compact(spec, now_ts=self.t0 + 5, **opts),
+                             (False, "active_subagents"))
+
+    def test_worker_compacts_and_resumes_once_while_t3_child_is_still_running(self):
+        create_mock_t3_db(self.db_path, run_ordinal=4, active_subagent=True)
+        opts = dict(config_path=self.cfg, data_dir=self.data_dir)
+        common.save_intra_turn_state("conv-1", dict(status="checkpoint_requested",
+                                                    requested_at=self.t0), data_dir=self.data_dir)
+        steps = [self._planner_step(31, 240000, content=common.CHECKPOINT_RESUME_MARKER)]
+        write_transcript(self.transcript, steps)
+        spec = stop_hook.should_arm_pre_compact(
+            dict(conversationId="conv-1", fullyIdle=True, transcriptPath=str(self.transcript)),
+            now_ts=self.t0 + 1, db_path=self.db_path, **opts)
+        common.write_armed_timer("conv-1", spec, data_dir=self.data_dir)
+        sent = []
+
+        def send(*args, message_id, text, **kwargs):
+            sent.append(text)
+            if text == "/compact":
+                con = sqlite3.connect(self.db_path)
+                self.addCleanup(con.close)
+                con.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            ("run-5", "thread-1", 5, "antigravity", "pt-1", "completed",
+                             self.t0_iso, self.t0_iso, json.dumps({"userMessageId": message_id}), "antigravity"))
+                con.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (message_id, "thread-1", "run-5", None, "user", 0, self.t0_iso, self.t0_iso,
+                             json.dumps(dict(createdBy="user", creationSource="server", text=text)), text))
+                con.commit()
+                write_transcript(self.transcript, steps + [
+                    dict(step_index=32, type="USER_INPUT", source="USER_EXPLICIT", content=text),
+                    dict(step_index=33, type="CHECKPOINT", status="DONE")])
+            return worker.SilentDispatchResult(rc=0, err="", pre_dispatch=False)
+
+        with (
+            mock.patch.object(worker, "_dispatch_t3_ws_message", side_effect=send),
+            mock.patch.object(worker.time, "time", return_value=self.t0 + 4),
+            mock.patch.object(worker.time, "sleep", side_effect=AssertionError("unexpected deferral")),
+        ):
+            self.assertEqual(worker.run_worker("conv-1", spec["arm_token"], **opts), 0)
+            self.assertEqual(worker.run_worker("conv-1", spec["arm_token"], **opts), 0)
+        self.assertEqual(sent, ["/compact", spec["resume_prompt"]])
+        self.assertIn("sub-1", sent[1])
+        self.assertEqual(common.inspect_t3_thread(self.db_path, "conv-1")["running_delegate_ids"], ["sub-1"])
+
+    def test_hard_threshold_requests_native_drain_once_then_checkpoints(self):
+        create_mock_t3_db(self.db_path, run_status="running")
+        payload = dict(conversationId="conv-1", invocationNum=2, transcriptPath=str(self.transcript))
+        opts = dict(config_path=self.cfg, data_dir=self.data_dir, db_path=self.db_path)
+        steps = [self._planner_step(30, 255000),
+                 dict(step_index=31, type="GENERIC", status="RUNNING",
+                      content="Tool is running as a background task with task id: conv-1/task-31")]
+        write_transcript(self.transcript, steps)
+        response = pre_hook.evaluate_pre_invocation(payload, now_ts=self.t0, **opts)
+        self.assertIn("暂停派发", response["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(pre_hook.evaluate_pre_invocation(payload, now_ts=self.t0 + 1, **opts), {})
+        steps.append(dict(step_index=32, type="SYSTEM_MESSAGE",
+                          content="[Message] sender=conv-1/task-31 content=done"))
+        write_transcript(self.transcript, steps)
+        response = pre_hook.evaluate_pre_invocation(payload, now_ts=self.t0 + 2, **opts)
+        self.assertIn("CHECKPOINT REQUEST", response["injectSteps"][0]["systemMessage"]["systemMessage"])
 
     def test_native_subagent_in_transcript_and_t3_db_defers_soft_trigger(self) -> None:
         create_mock_t3_db(self.db_path, run_status="running")

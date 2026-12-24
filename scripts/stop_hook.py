@@ -27,6 +27,7 @@ from common import (
     CONFIG_PATH,
     append_log,
     atomic_write_json,
+    can_compact_with_delegates,
     clear_armed_timer,
     clear_intra_turn_pending,
     effective_arm_min_tokens,
@@ -142,9 +143,7 @@ def should_arm_pre_compact(
     # either. AGY already checks native subagents via `fullyIdle` (checked
     # above); T3 only transitions `origin='provider_native'` subagents from
     # `running` -> `idle` ~300-500ms AFTER the Stop hook returns.
-    # The detached worker still strictly verifies `active_subagents == 0`
-    # (including provider_native and claimed) 25 minutes later before sending
-    # `/compact`.
+    # The worker rechecks native work and delivery state before dispatch.
     skip_reasons: list[str] = []
     if t3_info.get("is_scheduled_fresh_session"):
         skip_reasons.append("scheduled_fresh_session")
@@ -169,7 +168,8 @@ def should_arm_pre_compact(
         and t_info["context_tokens"] >= effective_subagent_defer_min_tokens(cfg)
     )
     armed_with_running_subagents = False
-    if running_provider_subs > 0:
+    concurrent = can_compact_with_delegates(cfg, t3_info, t_info["context_tokens"])
+    if running_provider_subs > 0 and not concurrent:
         if can_defer_subagents:
             armed_with_running_subagents = True
         else:
@@ -228,6 +228,12 @@ def should_arm_pre_compact(
             spec["override_idle_seconds"] = int(cfg["intra_turn_compact_delay_seconds"])
             spec["trigger_override"] = "intra_turn_checkpoint"
             spec["resume_prompt"] = str(cfg["intra_turn_resume_prompt"])
+            if concurrent:
+                delegate_ids = ", ".join(t3_info["running_delegate_ids"])
+                spec["resume_prompt"] += (
+                    f"\n压缩前仍在运行的 T3 委托 ID 为 {delegate_ids}。"
+                    "请按 T3 的通知接收回报，先继续可独立完成的工作，不要重复处理结果或重新派发。"
+                )
     return spec
 
 

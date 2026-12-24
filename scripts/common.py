@@ -394,6 +394,22 @@ def effective_arm_min_tokens(cfg: dict[str, Any]) -> int:
     return min(candidates)
 
 
+def can_compact_with_delegates(
+    cfg: dict[str, Any], info: dict[str, Any], tokens: int, *, provider: str = "antigravity"
+) -> bool:
+    """Only independent T3 children can outlive a parent checkpoint."""
+    children = info.get("running_delegate_ids") or []
+    return bool(
+        provider == "antigravity"
+        and cfg["intra_turn_auto_compact_enabled"]
+        and cfg["silent_auto_pre_compact"]
+        and tokens >= cfg["intra_turn_soft_tokens"]
+        and children
+        and len(children) == info.get("active_provider_subagents")
+        and not info.get("active_side_subagents")
+    )
+
+
 def effective_subagent_defer_min_tokens(cfg: dict[str, Any]) -> int:
     """Return the minimum token threshold for deferring on running subagents."""
     configured = int(cfg.get("subagent_defer_min_tokens") or 0)
@@ -711,6 +727,7 @@ def clear_intra_turn_pending(
         st.pop("requested_step_index", None)
         st.pop("hard_denies", None)
         st.pop("armed_token", None)
+        st.pop("drain_requested", None)
         st.pop("last_defer_reason", None)
         st.pop("last_defer_step_index", None)
         return st
@@ -1842,9 +1859,14 @@ def inspect_t3_thread(
             (thread_id,),
         ).fetchone()[0]
 
+        # Older projections omit IDs. Keep their original wait behavior.
+        has_delegate_ids = driver == "antigravity" and any(
+            row[1] == "subagent_id"
+            for row in con.execute("PRAGMA table_info(orchestration_v2_projection_subagents)")
+        )
         subagent_rows = con.execute(
-            """
-            SELECT status, origin, completion_delivery_state, run_id
+            f"""
+            SELECT status, origin, completion_delivery_state, run_id, {"subagent_id" if has_delegate_ids else "NULL"}
             FROM orchestration_v2_projection_subagents
             WHERE thread_id = ?
               AND (
@@ -1871,12 +1893,15 @@ def inspect_t3_thread(
         pending_delivery_provider_count = 0
         active_provider_subagent_count = 0
         active_side_subagent_count = 0
-        for st_val, orig_val, deliv_val, sub_run_id in subagent_rows:
+        running_delegate_ids = []
+        for st_val, orig_val, deliv_val, sub_run_id, sub_id in subagent_rows:
             parent_pt_id = run_pt_by_run_id.get(str(sub_run_id)) if sub_run_id else None
             is_side = bool(parent_pt_id and parent_pt_id != provider_thread_id)
             is_active = False
             if st_val in ACTIVE_SUBAGENT_STATUSES:
                 is_active = True
+                if orig_val == "app_owned" and parent_pt_id == provider_thread_id and sub_id:
+                    running_delegate_ids.append(str(sub_id))
                 if orig_val == "provider_native":
                     running_provider_native_count += 1
                     if not is_side:
@@ -1993,6 +2018,7 @@ def inspect_t3_thread(
             "pending_delivery_provider_subagents": int(pending_delivery_provider_count),
             "claimed_delivery_subagents": int(claimed_delivery_subagent_count),
             "active_subagents": int(active_subagent_count),
+            "running_delegate_ids": running_delegate_ids,
             "active_provider_subagents": int(active_provider_subagent_count),
             "active_side_subagents": int(active_side_subagent_count),
             "latest_user_text": latest_user_text.strip(),

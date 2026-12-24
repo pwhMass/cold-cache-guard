@@ -4,8 +4,9 @@
 Sleeps until `armed_at + pre_compact_idle_minutes * 60` (polling its arm token
 every 15s so it exits early if the user replies), then performs strict live
 safety checks against both `transcriptPath` and T3's `statev2.sqlite` before
-dispatching a silent `idleCompaction="beforeCacheExpires"` `/compact` via T3's
-official local WebSocket RPC (or `t3 thread send` if `silent_auto_pre_compact`
+dispatching a silent `/compact` (`createdBy="agent"`, `creationSource="server"`,
+omitting `idleCompaction` so T3 v0.1.17+ does not silently drop non-Claude threads)
+via T3's official local WebSocket RPC (or `t3 thread send` if `silent_auto_pre_compact`
 is explicitly disabled).
 """
 
@@ -508,7 +509,16 @@ def dispatch_silent_compact(
     *,
     timeout_s: float = T3_SEND_TIMEOUT_SECONDS,
 ) -> SilentDispatchResult:
-    """Dispatch `/compact` with `idleCompaction='beforeCacheExpires'` so T3 stays silent."""
+    """Dispatch a silent `/compact` (`createdBy='agent'`, `creationSource='server'`).
+
+    Note: `idleCompaction` is intentionally omitted (None). T3 Code v0.1.17+
+    silently drops `message.dispatch` with `idleCompaction='beforeCacheExpires'`
+    when `idleCompactionWindow()` returns null (hard-coded to `claudeAgent` only),
+    emitting only `thread.metadata-updated` while still returning RPC Success.
+    T3's `isIdleCompactionMessage` / `idleCompactionOf` still treat
+    `createdBy='agent'` + `creationSource='server'` + `/compact` as silent idle
+    compaction across all providers (Antigravity, Codex, Claude).
+    """
     token_slug = (arm_token or "now")[:12]
     return _dispatch_t3_ws_message(
         t3_bin,
@@ -518,7 +528,7 @@ def dispatch_silent_compact(
         message_id=f"ccg-idle-compact:{thread_id}:{token_slug}",
         text="/compact",
         session_label="cold-cache-guard-compact",
-        idle_compaction="beforeCacheExpires",
+        idle_compaction=None,
         timeout_s=timeout_s,
     )
 
@@ -579,6 +589,8 @@ def wait_for_compaction_complete(
             return False, "thread_closed_or_snoozed"
         if t3_info["pending_runtime_requests"] > 0:
             return False, "pending_runtime_request"
+        if t3_info.get("pending_merge_back_transfers", 0) > 0:
+            return False, "pending_merge_back_transfer"
 
         actual_pt_ord = t3_info.get("latest_provider_run_ordinal", t3_info["latest_run_ordinal"])
         new_run_appeared = (
@@ -795,6 +807,8 @@ def verify_ready_to_compact(
         return False, f"new_run_started:{actual_pt_ord}"
     if t3_info["pending_runtime_requests"] > 0:
         return False, "pending_runtime_request"
+    if t3_info.get("pending_merge_back_transfers", 0) > 0:
+        return False, "pending_merge_back_transfer"
     if t3_info.get("active_provider_subagents", t3_info["active_subagents"]) > 0:
         return False, "active_subagents"
     latest_pt_user = t3_info.get("latest_provider_user_text", t3_info["latest_user_text"])
@@ -1073,7 +1087,7 @@ def run_worker(
     if dry_run:
         if silent_mode:
             print(
-                f"DRY_RUN: would send silent idleCompaction=beforeCacheExpires /compact to thread {thread_id}"
+                f"DRY_RUN: would send silent server-agent /compact to thread {thread_id}"
             )
         else:
             print(f"DRY_RUN: would run `{t3_bin} thread send {thread_id} /compact`")

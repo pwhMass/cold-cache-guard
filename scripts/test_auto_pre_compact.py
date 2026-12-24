@@ -1673,7 +1673,7 @@ class AutoPreCompactTests(unittest.TestCase):
         self.assertEqual(bad_cfg["high_context_idle_minutes"], 5)
 
     def test_silent_ws_dispatch_end_to_end_with_mock_server_and_revokes_session(self) -> None:
-        """Silent auto-compact issues scoped token, gets WS ticket, sends idleCompaction='beforeCacheExpires', and revokes session."""
+        """Silent auto-compact issues scoped token, gets WS ticket, sends silent server-agent /compact (omitting idleCompaction), and revokes session."""
         import base64
         import hashlib
         import socket
@@ -1853,7 +1853,7 @@ class AutoPreCompactTests(unittest.TestCase):
         self.assertEqual(payload["type"], "message.dispatch")
         self.assertEqual(payload["threadId"], "thread-silent-1")
         self.assertEqual(payload["text"], "/compact")
-        self.assertEqual(payload["idleCompaction"], "beforeCacheExpires")
+        self.assertNotIn("idleCompaction", payload)
         self.assertEqual(payload["createdBy"], "agent")
         self.assertEqual(payload["creationSource"], "server")
         self.assertEqual(payload["dispatchMode"], {"type": "start_immediately"})
@@ -2044,6 +2044,149 @@ class AutoPreCompactTests(unittest.TestCase):
         self.assertTrue(info["latest_provider_run_is_automated"])
         self.assertEqual(info["latest_provider_user_trigger"], "idle_compaction")
         self.assertAlmostEqual(info["last_human_provider_run_ts"], human_ts, delta=2.0)
+
+        # New T3 v0.1.17+ silent compact shape (no idleCompaction field, agent/server, empty attachments)
+        compact2_iso = datetime.fromtimestamp(self.last_ts + 120, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        con = sqlite3.connect(str(self.db))
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "run-compact-2",
+                "thread-1",
+                14,
+                "antigravity",
+                "pt-1",
+                "completed",
+                compact2_iso,
+                compact2_iso,
+                json.dumps({"userMessageId": "msg-compact-2", "freshContext": False}),
+                "antigravity",
+            ),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "msg-compact-2",
+                "thread-1",
+                "run-compact-2",
+                "n-2",
+                "user",
+                0,
+                compact2_iso,
+                compact2_iso,
+                json.dumps({"text": "/compact", "createdBy": "agent", "creationSource": "server", "attachments": []}),
+                "/compact",
+            ),
+        )
+        con.commit()
+        con.close()
+
+        info2 = common.inspect_t3_thread(self.db, "conv-1", now_ts=self.last_ts + 120)
+        assert info2 is not None
+        self.assertTrue(info2["latest_provider_run_is_automated"])
+        self.assertEqual(info2["latest_provider_user_trigger"], "idle_compaction")
+
+        # Attachments disqualify idle_compaction classification (falls back to automated)
+        compact3_iso = datetime.fromtimestamp(self.last_ts + 180, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        con = sqlite3.connect(str(self.db))
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "run-compact-3",
+                "thread-1",
+                15,
+                "antigravity",
+                "pt-1",
+                "completed",
+                compact3_iso,
+                compact3_iso,
+                json.dumps({"userMessageId": "msg-compact-3", "freshContext": False}),
+                "antigravity",
+            ),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "msg-compact-3",
+                "thread-1",
+                "run-compact-3",
+                "n-3",
+                "user",
+                0,
+                compact3_iso,
+                compact3_iso,
+                json.dumps({
+                    "text": "/compact",
+                    "createdBy": "agent",
+                    "creationSource": "server",
+                    "attachments": [{"id": "att-1"}],
+                }),
+                "/compact",
+            ),
+        )
+        con.commit()
+        con.close()
+
+        info3 = common.inspect_t3_thread(self.db, "conv-1", now_ts=self.last_ts + 180)
+        assert info3 is not None
+        self.assertTrue(info3["latest_provider_run_is_automated"])
+        self.assertEqual(info3["latest_provider_user_trigger"], "automated")
+
+    def test_pending_merge_back_transfer_blocks_pre_compact(self) -> None:
+        """Pending merge_back context transfers must block auto pre-compaction so fork context is not consumed."""
+        create_mock_t3_db(self.db, run_ordinal=12)
+        self._write_planner_transcript(tokens=220000)
+        now_iso = datetime.fromtimestamp(self.last_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        con = sqlite3.connect(str(self.db))
+        con.execute(
+            """
+            CREATE TABLE orchestration_v2_projection_context_transfers (
+                context_transfer_id TEXT PRIMARY KEY,
+                source_thread_id TEXT NOT NULL,
+                target_thread_id TEXT NOT NULL,
+                target_run_id TEXT,
+                type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_context_transfers VALUES (?,?,?,?,?,?,?,?)",
+            (
+                "ct-merge-1",
+                "thread-fork-1",
+                "thread-1",
+                None,
+                "merge_back",
+                "pending",
+                now_iso,
+                "{}",
+            ),
+        )
+        con.commit()
+        con.close()
+
+        info = common.inspect_t3_thread(self.db, "conv-1", now_ts=self.last_ts + 700)
+        assert info is not None
+        self.assertEqual(info["pending_merge_back_transfers"], 1)
+
+        spec = stop_hook.should_arm_pre_compact(
+            self._stop_payload(), now_ts=self.last_ts + 2, config_path=self.cfg, db_path=self.db
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        common.atomic_write_json(common.timer_file_path("conv-1", self.data_dir), spec)
+        ready, reason = worker.verify_ready_to_compact(
+            spec,
+            config_path=self.cfg,
+            data_dir=self.data_dir,
+            db_path=self.db,
+            now_ts=self.last_ts + 700,
+        )
+        self.assertFalse(ready)
+        self.assertEqual(reason, "pending_merge_back_transfer")
 
     def test_silent_ws_rejects_non_loopback_origin_disables_redirects_and_sanitizes_issue_error(self) -> None:
         """Loopback origin validation, HTTP 302 redirect blocking, and CLI stderr omission prevent bearer leaks."""

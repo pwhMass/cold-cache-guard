@@ -1350,7 +1350,12 @@ def inspect_t3_thread(
                 trigger = "delegated_completion"
             elif obj.get("notification") is not None:
                 trigger = "notification"
-            elif obj.get("idleCompaction") is not None:
+            elif obj.get("idleCompaction") is not None or (
+                obj.get("createdBy") == "agent"
+                and obj.get("creationSource") == "server"
+                and text.lower() == "/compact"
+                and not obj.get("attachments")
+            ):
                 trigger = "idle_compaction"
             elif obj.get("createdBy") not in (None, "", "user"):
                 trigger = "automated"
@@ -1633,6 +1638,20 @@ def inspect_t3_thread(
             con, thread_id, after_ts=now - 60.0
         )
 
+        pending_merge_back_transfers = 0
+        try:
+            mb_row = con.execute(
+                """
+                SELECT COUNT(*) FROM orchestration_v2_projection_context_transfers
+                WHERE target_thread_id = ? AND type = 'merge_back' AND status = 'pending'
+                """,
+                (thread_id,),
+            ).fetchone()
+            if mb_row is not None:
+                pending_merge_back_transfers = int(mb_row[0] or 0)
+        except sqlite3.OperationalError:
+            pending_merge_back_transfers = 0
+
         return {
             "thread_id": thread_id,
             "provider_thread_id": provider_thread_id,
@@ -1655,6 +1674,7 @@ def inspect_t3_thread(
             "latest_provider_run_ordinal": latest_provider_run_ordinal,
             "latest_provider_run_status": latest_provider_run_status,
             "pending_runtime_requests": int(pending_req_count),
+            "pending_merge_back_transfers": int(pending_merge_back_transfers),
             "running_subagents": int(running_subagent_count),
             "running_app_owned_subagents": int(running_app_owned_count),
             "running_app_owned_provider_subagents": int(running_app_owned_provider_count),

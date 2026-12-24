@@ -39,6 +39,7 @@ from common import (
     load_config,
     load_intra_turn_state,
     plugin_data_dir,
+    record_last_idle_step_index,
     resolve_t3_bin,
     resolve_t3_state_db,
     timer_file_path,
@@ -215,10 +216,18 @@ def should_arm_pre_compact(
         "t3_state_db": str(resolved_db),
     }
     if is_intra_turn_checkpoint and not armed_with_running_subagents:
-        spec["auto_resume"] = True
-        spec["override_idle_seconds"] = int(cfg["intra_turn_compact_delay_seconds"])
-        spec["trigger_override"] = "intra_turn_checkpoint"
-        spec["resume_prompt"] = str(cfg["intra_turn_resume_prompt"])
+        if t3_info.get("has_queued_run"):
+            clear_intra_turn_pending(conv_id, data_dir=data_dir)
+            append_log(
+                f"intra_turn_aborted_queued_run thread={t3_info['thread_id']} conv={conv_id} "
+                f"tokens={t_info['context_tokens']}",
+                data_dir=data_dir,
+            )
+        else:
+            spec["auto_resume"] = True
+            spec["override_idle_seconds"] = int(cfg["intra_turn_compact_delay_seconds"])
+            spec["trigger_override"] = "intra_turn_checkpoint"
+            spec["resume_prompt"] = str(cfg["intra_turn_resume_prompt"])
     return spec
 
 
@@ -373,18 +382,42 @@ def arm_and_spawn(
     )
 
 
+def _record_idle_watermark(
+    payload: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+) -> None:
+    """When a turn genuinely ends (fullyIdle != False), persist the highest step index."""
+    if payload.get("fullyIdle", True) is False:
+        return
+    conv_id = str(payload.get("conversationId") or "").strip()
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    if not conv_id or not transcript_path:
+        return
+    t_info = inspect_transcript(transcript_path)
+    if t_info is None:
+        return
+    max_idx = t_info.get("max_step_index")
+    if isinstance(max_idx, int):
+        record_last_idle_step_index(conv_id, max_idx, data_dir=data_dir)
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if isinstance(payload, dict):
             conv_id = str(payload.get("conversationId") or "").strip()
+            fully_idle = payload.get("fullyIdle", True) is not False
+            if fully_idle:
+                _record_idle_watermark(payload)
             spec = should_arm_pre_compact(payload)
             if spec is not None:
                 arm_and_spawn(spec)
             elif conv_id:
                 clear_armed_timer(conv_id)
-                clear_intra_turn_pending(conv_id)
+                if fully_idle:
+                    clear_intra_turn_pending(conv_id)
     except Exception as exc:  # noqa: BLE001
         print(f"[cold-cache-guard stop_hook error] {exc}", file=sys.stderr)
     finally:

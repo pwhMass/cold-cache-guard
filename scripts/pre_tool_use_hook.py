@@ -71,8 +71,20 @@ def evaluate_pre_tool_use(
     if not transcript_path:
         return {}
 
-    info = inspect_transcript(transcript_path)
+    info = inspect_transcript(
+        transcript_path,
+        background_threshold=int(cfg["intra_turn_hard_tokens"]),
+        after_step_index=state.get("last_idle_step_index")
+        if isinstance(state.get("last_idle_step_index"), int)
+        else None,
+    )
     if info is None or info["compacted_after_planner"]:
+        return {}
+    # Never hard-brake tool calls while Antigravity background tasks or native subagents
+    # are still running in this turn (e.g. checking/killing/reading them before stopping).
+    if int(info.get("active_background_tasks") or 0) > 0 or int(
+        info.get("active_native_subagents") or 0
+    ) > 0:
         return {}
 
     context_tokens = int(info["context_tokens"])

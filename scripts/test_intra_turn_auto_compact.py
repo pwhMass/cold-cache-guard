@@ -295,14 +295,14 @@ class IntraTurnAutoCompactTests(unittest.TestCase):
                 "completed",
                 "2026-12-17T00:00:14Z",
                 "2026-12-17T00:00:20Z",
-                json.dumps({"userMessageId": "msg-compact"}),
+                json.dumps({"userMessageId": "ccg-idle-compact:thread-1:tok-abc123"}),
                 "antigravity",
             ),
         )
         con.execute(
             "INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?,?,?,?,?)",
             (
-                "msg-compact",
+                "ccg-idle-compact:thread-1:tok-abc123",
                 "thread-1",
                 "run-5",
                 None,
@@ -383,6 +383,69 @@ class IntraTurnAutoCompactTests(unittest.TestCase):
         st = common.load_intra_turn_state("conv-1", data_dir=self.data_dir)
         self.assertEqual(st.get("status"), "idle")
         self.assertEqual(len(st.get("completed_cycles") or []), 1)
+
+    def test_server_compact_persisted_as_user_matches_only_own_dispatch(self) -> None:
+        create_mock_t3_db(self.db_path, run_status="completed", run_ordinal=5)
+        write_transcript(self.transcript, [
+            self._planner_step(30, 240558),
+            {"step_index": 31, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"},
+            {"step_index": 32, "type": "CHECKPOINT", "status": "DONE"},
+        ])
+        spec = dict(arm_token="0123456789abcdef", conversation_id="conv-1",
+                    thread_id="thread-1", transcript_path=str(self.transcript),
+                    last_planner_step_index=30, expected_provider_run_ordinal=4,
+                    resume_prompt="continue")
+        cfg = common.load_config(self.cfg)
+        with sqlite3.connect(self.db_path) as con:
+            for message_id, text, reason in [
+                ("ccg-idle-compact:thread-1:0123456789ab", "/compact", "compacted"),
+                ("ccg-idle-compact:thread-1:111111111111", "/compact", "unexpected_compaction"),
+                ("manual", "/compact", "human_interrupted_run"),
+                ("ccg-idle-compact:thread-1:0123456789ab", "stop", "human_interrupted_run"),
+            ]:
+                con.execute("DELETE FROM orchestration_v2_projection_messages")
+                con.execute("UPDATE orchestration_v2_projection_runs SET payload_json=? WHERE ordinal=5",
+                            (json.dumps({"userMessageId": message_id}),))
+                con.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (message_id, "thread-1", "run-5", None, "user", 0,
+                             "2026-12-17T00:00:14Z", "2026-12-17T00:00:14Z",
+                             json.dumps(dict(createdBy="user", creationSource="server",
+                                             text=text, attachments=[])), None))
+                con.commit()
+                if reason == "compacted":
+                    con.execute("UPDATE orchestration_v2_projection_runs SET status='queued'")
+                    con.commit()
+                    def finish_compact(_delay):
+                        con.execute("UPDATE orchestration_v2_projection_runs SET status='completed'")
+                        con.commit()
+                    with mock.patch.object(worker.time, "sleep", side_effect=finish_compact) as poll:
+                        self.assertEqual(worker.wait_for_compaction_complete(
+                            spec, self.db_path, cfg, timeout_s=1), (True, "compacted"))
+                        poll.assert_called_once()
+                    con.execute(
+                        "INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        ("run-6", "thread-1", 6, "antigravity", None, "preparing",
+                         "2026-12-17T00:00:22Z", None, json.dumps({"userMessageId": "human"}),
+                         "antigravity"))
+                    for status in ("queued", "preparing", "starting", "running"):
+                        con.execute("UPDATE orchestration_v2_projection_runs SET status=? WHERE ordinal=6",
+                                    (status,))
+                        con.commit()
+                        self.assertEqual(worker.wait_for_compaction_complete(
+                            spec, self.db_path, cfg, timeout_s=1), (False, "queued_run"))
+                    con.execute("DELETE FROM orchestration_v2_projection_runs WHERE ordinal=6")
+                    con.commit()
+                with self.subTest(message_id=message_id, text=text):
+                    self.assertEqual(worker.wait_for_compaction_complete(
+                        spec, self.db_path, cfg, timeout_s=1), (reason == "compacted", reason))
+                    with mock.patch.object(worker, "dispatch_auto_resume",
+                                           return_value=worker.SilentDispatchResult(
+                                               rc=0, err="", pre_dispatch=False)) as resume:
+                        worker._handle_auto_resume(spec, self.t3_bin, self.db_path, cfg,
+                                                   data_dir=self.data_dir)
+                        self.assertEqual(resume.call_count, int(reason == "compacted"))
+        con.close()
 
     def test_human_takeover_aborts_auto_resume(self) -> None:
         create_mock_t3_db(self.db_path, run_status="completed", run_ordinal=4)
@@ -503,6 +566,600 @@ class IntraTurnAutoCompactTests(unittest.TestCase):
             db_path=self.db_path,
         )
         self.assertEqual(res_sub, {})
+
+    def test_cli_only_mode_does_not_ask_model_to_pause(self) -> None:
+        create_mock_t3_db(self.db_path, run_status="running")
+        write_transcript(self.transcript, [self._planner_step(40, 240000)])
+        cfg = json.loads(self.cfg.read_text())
+        cfg["silent_auto_pre_compact"] = False
+        self.cfg.write_text(json.dumps(cfg))
+        self.assertEqual(pre_hook.evaluate_pre_invocation(
+            {"conversationId": "conv-1", "invocationNum": 2,
+             "transcriptPath": str(self.transcript)},
+            now_ts=self.t0, config_path=self.cfg, data_dir=self.data_dir,
+            db_path=self.db_path), {})
+
+    def test_long_tool_output_and_unrelated_empty_list_do_not_hide_running_task(self) -> None:
+        steps = [
+            {"step_index": 1, "type": "GENERIC", "status": "RUNNING",
+             "content": "Tool is running as a background task with task id: conv-1/task-1"},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE",
+             "content": "x" * common.SMALL_TAIL_BYTES},
+            self._planner_step(3, 240000),
+            {"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "[]"},
+        ]
+        write_transcript(self.transcript, steps)
+        info = common.inspect_transcript(str(self.transcript), after_step_index=0,
+                                         background_threshold=235000)
+        self.assertEqual(info["active_background_tasks"], 1)
+        steps[2]["tool_calls"] = [{"name": "run_command"}]
+        steps[3]["content"] = "Task: conv-1/task-1\nStatus: DONE"
+        self.assertEqual(common.count_active_background_work(steps)["active_background_tasks"], 1)
+        steps[3]["content"] = "[]"
+        steps[2]["tool_calls"] = [{"name": "manage_task", "args": {"Action": '"list"'}}]
+        self.assertEqual(common.count_active_background_work(steps)["active_background_tasks"], 0)
+
+    def test_soft_trigger_defers_while_background_tasks_running_and_fires_after_finish(
+        self,
+    ) -> None:
+        create_mock_t3_db(self.db_path, run_status="running")
+        steps = [
+            self._planner_step(203, 225000),
+            {
+                "step_index": 204,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": (
+                    "Created At: 2026-12-25T07:22:29+08:00\n"
+                    "Tool is running as a background task with task id: conv-1/task-204\n"
+                    "Task Description: python3 scan.py"
+                ),
+            },
+            {
+                "step_index": 206,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": (
+                    "Created At: 2026-12-25T07:22:48+08:00\n"
+                    "Tool is running as a background task with task id: conv-1/task-206\n"
+                    "Task Description: python3 grep.py"
+                ),
+            },
+            {
+                "step_index": 207,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    '[Message] timestamp=2026-12-24T23:22:45Z sender=conv-1/task-204 '
+                    'priority=MESSAGE_PRIORITY_HIGH content=Task id "conv-1/task-204" finished with result:\nok'
+                ),
+            },
+            self._planner_step(211, 236000),
+            {
+                "step_index": 212,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": (
+                    "Created At: 2026-12-25T07:23:18+08:00\n"
+                    "Tool is running as a background task with task id: conv-1/task-212\n"
+                    "Task Description: python3 fetch.py"
+                ),
+            },
+        ]
+        write_transcript(self.transcript, steps)
+        payload = {
+            "conversationId": "conv-1",
+            "rootConversationId": "conv-1",
+            "invocationNum": 4,
+            "transcriptPath": str(self.transcript),
+        }
+
+        # 2 active background tasks (task-206, task-212) -> must defer.
+        res1 = pre_hook.evaluate_pre_invocation(
+            payload,
+            now_ts=self.t0 + 10,
+            config_path=self.cfg,
+            data_dir=self.data_dir,
+            db_path=self.db_path,
+        )
+        self.assertEqual(res1, {})
+        self.assertNotEqual(
+            common.load_intra_turn_state("conv-1", data_dir=self.data_dir).get("status"),
+            "checkpoint_requested",
+        )
+
+        # Progress timeout notice for task-206 is NOT completion -> still defers.
+        steps.append(
+            {
+                "step_index": 213,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    "[Message] timestamp=2026-12-24T23:23:30Z sender=conv-1/task-206 "
+                    "priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 60s: python3 grep.py"
+                ),
+            }
+        )
+        # task-212 finishes -> still 1 active task (task-206) -> still defers.
+        steps.append(
+            {
+                "step_index": 215,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    '[Message] timestamp=2026-12-24T23:23:41Z sender=conv-1/task-212 '
+                    'priority=MESSAGE_PRIORITY_HIGH content=Task id "conv-1/task-212" finished with result:\ndone'
+                ),
+            }
+        )
+        steps.append(self._planner_step(216, 241000))
+        write_transcript(self.transcript, steps)
+        res2 = pre_hook.evaluate_pre_invocation(
+            dict(payload, invocationNum=5),
+            now_ts=self.t0 + 20,
+            config_path=self.cfg,
+            data_dir=self.data_dir,
+            db_path=self.db_path,
+        )
+        self.assertEqual(res2, {})
+
+        # task-206 finishes -> 0 active background tasks -> soft trigger fires cleanly!
+        steps.append(
+            {
+                "step_index": 220,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": (
+                    "<SYSTEM_MESSAGE>\n"
+                    '[Message] timestamp=2026-12-24T23:24:28Z sender=conv-1/task-206 '
+                    'priority=MESSAGE_PRIORITY_HIGH content=Task id "conv-1/task-206" finished with result:\nall done'
+                ),
+            }
+        )
+        write_transcript(self.transcript, steps)
+        res3 = pre_hook.evaluate_pre_invocation(
+            dict(payload, invocationNum=6),
+            now_ts=self.t0 + 30,
+            config_path=self.cfg,
+            data_dir=self.data_dir,
+            db_path=self.db_path,
+        )
+        self.assertIn("injectSteps", res3)
+        self.assertIn(
+            "AUTO-COMPACT CHECKPOINT REQUEST",
+            res3["injectSteps"][0]["systemMessage"]["systemMessage"],
+        )
+
+    def test_bg_task_daemon_timer_any_manage_list_and_done_stdout_no_false_positive(
+        self,
+    ) -> None:
+        create_mock_t3_db(self.db_path, run_status="running")
+        steps = [
+            # 1. IsDaemon=true command must NOT block intra-turn trigger.
+            {
+                **self._planner_step(10, 220000),
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": '"npm run dev"', "IsDaemon": "true"},
+                    }
+                ],
+            },
+            {
+                "step_index": 11,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": (
+                    "Created At: 2026-12-25T07:00:00+08:00\n"
+                    "Tool is running as a background task with task id: conv-1/task-11\n"
+                    "Task Description: npm run dev"
+                ),
+            },
+            # 2. Timer with TimerCondition="any" cancelled implicitly by another SYSTEM_MESSAGE.
+            {
+                **self._planner_step(12, 222000),
+                "tool_calls": [
+                    {
+                        "name": "schedule",
+                        "args": {
+                            "DurationSeconds": "120",
+                            "Prompt": '"check job"',
+                            "TimerCondition": '"any"',
+                        },
+                    }
+                ],
+            },
+            {
+                "step_index": 13,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": (
+                    "Created At: 2026-12-25T07:00:10+08:00\n"
+                    "Tool is running as a background task with task id: conv-1/task-13\n"
+                    "Task Description: Timer: 2m, Prompt: check job"
+                ),
+            },
+            {
+                "step_index": 14,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-24T23:00:20Z sender=conv-1/task-other content=done",
+            },
+            # 3. Task cleared via manage_task(kill) and another via manage_task(status DONE).
+            {
+                "step_index": 15,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": (
+                    "Created At: 2026-12-25T07:00:25+08:00\n"
+                    "Tool is running as a background task with task id: conv-1/task-15\n"
+                    "Task Description: sleep 100"
+                ),
+            },
+            {
+                "step_index": 16,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": (
+                    "Created At: 2026-12-25T07:00:26+08:00\n"
+                    "Completed At: 2026-12-25T07:00:26+08:00\n"
+                    'Task "conv-1/task-15" cancelled.'
+                ),
+            },
+            {
+                "step_index": 17,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": (
+                    "Created At: 2026-12-25T07:00:27+08:00\n"
+                    "Tool is running as a background task with task id: conv-1/task-17\n"
+                    "Task Description: python3 job.py"
+                ),
+            },
+            {
+                "step_index": 18,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": (
+                    "Created At: 2026-12-25T07:00:28+08:00\n"
+                    "Completed At: 2026-12-25T07:00:28+08:00\n"
+                    "Task: conv-1/task-17\nStatus: DONE\nLog: file:///tmp/x"
+                ),
+            },
+            # 4. DONE step quoting a transcript snippet must NOT cause a false positive.
+            {
+                "step_index": 19,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": (
+                    "Created At: 2026-12-25T07:00:29+08:00\n"
+                    "Completed At: 2026-12-25T07:00:29+08:00\n"
+                    "Command output:\n"
+                    "Tool is running as a background task with task id: fake/task-999\n"
+                ),
+            },
+            self._planner_step(20, 228000),
+        ]
+        write_transcript(self.transcript, steps)
+        info = common.inspect_transcript(str(self.transcript))
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info["active_background_tasks"], 0)
+
+        res = pre_hook.evaluate_pre_invocation(
+            {
+                "conversationId": "conv-1",
+                "rootConversationId": "conv-1",
+                "invocationNum": 3,
+                "transcriptPath": str(self.transcript),
+            },
+            now_ts=self.t0 + 40,
+            config_path=self.cfg,
+            data_dir=self.data_dir,
+            db_path=self.db_path,
+        )
+        self.assertIn("injectSteps", res)
+
+    def test_native_subagent_in_transcript_and_t3_db_defers_soft_trigger(self) -> None:
+        create_mock_t3_db(self.db_path, run_status="running")
+        steps = [
+            self._planner_step(10, 230000),
+            {
+                "step_index": 11,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": (
+                    "Created At: 2026-12-25T07:00:00+08:00\n"
+                    "Completed At: 2026-12-25T07:00:01+08:00\n"
+                    'Created the following subagent:\n{\n  "conversationId": "sub-native-1"\n}'
+                ),
+            },
+        ]
+        write_transcript(self.transcript, steps)
+        payload = {
+            "conversationId": "conv-1",
+            "rootConversationId": "conv-1",
+            "invocationNum": 2,
+            "transcriptPath": str(self.transcript),
+        }
+        # Active native subagent in transcript -> must defer.
+        self.assertEqual(
+            pre_hook.evaluate_pre_invocation(
+                payload,
+                now_ts=self.t0 + 10,
+                config_path=self.cfg,
+                data_dir=self.data_dir,
+                db_path=self.db_path,
+            ),
+            {},
+        )
+
+        # Native subagent replies -> transcript clears it; now test T3 DB provider_native running guard.
+        steps.append(
+            {
+                "step_index": 12,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-24T23:01:00Z sender=sub-native-1 content=done",
+            }
+        )
+        write_transcript(self.transcript, steps)
+
+        con = sqlite3.connect(str(self.db_path))
+        con.execute(
+            """
+            INSERT INTO orchestration_v2_projection_subagents
+            (subagent_id, thread_id, run_id, origin, status, completion_delivery_state)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("sub-db-1", "thread-1", "run-1", "provider_native", "running", None),
+        )
+        con.commit()
+        con.close()
+
+        # T3 DB still reports provider_native running -> must defer.
+        self.assertEqual(
+            pre_hook.evaluate_pre_invocation(
+                dict(payload, invocationNum=3),
+                now_ts=self.t0 + 15,
+                config_path=self.cfg,
+                data_dir=self.data_dir,
+                db_path=self.db_path,
+            ),
+            {},
+        )
+
+        # Once DB marks provider_native idle -> soft trigger fires.
+        con = sqlite3.connect(str(self.db_path))
+        con.execute(
+            "UPDATE orchestration_v2_projection_subagents SET status = 'idle' WHERE subagent_id = 'sub-db-1'"
+        )
+        con.commit()
+        con.close()
+        res = pre_hook.evaluate_pre_invocation(
+            dict(payload, invocationNum=4),
+            now_ts=self.t0 + 20,
+            config_path=self.cfg,
+            data_dir=self.data_dir,
+            db_path=self.db_path,
+        )
+        self.assertIn("injectSteps", res)
+
+    def test_queued_run_defers_soft_trigger_and_aborts_stop_auto_resume(self) -> None:
+        create_mock_t3_db(self.db_path, run_status="running", run_ordinal=4)
+        # Insert a queued follow-up user run (ordinal 5).
+        con = sqlite3.connect(str(self.db_path))
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "run-5",
+                "thread-1",
+                5,
+                "antigravity",
+                None,
+                "queued",
+                "2026-12-17T00:00:08Z",
+                None,
+                json.dumps({"userMessageId": "msg-queued"}),
+                "antigravity",
+            ),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "msg-queued",
+                "thread-1",
+                "run-5",
+                None,
+                "user",
+                0,
+                "2026-12-17T00:00:08Z",
+                "2026-12-17T00:00:08Z",
+                json.dumps({"createdBy": "user", "text": "next question"}),
+                "next question",
+            ),
+        )
+        con.commit()
+        con.close()
+
+        write_transcript(
+            self.transcript,
+            [
+                self._planner_step(
+                    30,
+                    240000,
+                    content="[AUTO-COMPACT CHECKPOINT]\n- done: X\n- next: Y",
+                )
+            ],
+        )
+
+        spec = dict(arm_token="0123456789abcdef", conversation_id="conv-1",
+                    thread_id="thread-1", transcript_path=str(self.transcript),
+                    last_planner_step_index=30, expected_provider_run_ordinal=4)
+        self.assertEqual(worker.wait_for_compaction_complete(
+            spec, self.db_path, common.load_config(self.cfg), timeout_s=1),
+            (False, "queued_run"))
+
+        # 1. PreInvocation must NOT inject soft checkpoint request when a queued run exists.
+        res = pre_hook.evaluate_pre_invocation(
+            {
+                "conversationId": "conv-1",
+                "rootConversationId": "conv-1",
+                "invocationNum": 2,
+                "transcriptPath": str(self.transcript),
+            },
+            now_ts=self.t0 + 10,
+            config_path=self.cfg,
+            data_dir=self.data_dir,
+            db_path=self.db_path,
+        )
+        self.assertEqual(res, {})
+
+        # 2. Even if checkpoint_requested was already set before the user queued run-5,
+        #    Stop hook must NOT arm auto_resume when a queued run is waiting.
+        common.save_intra_turn_state(
+            "conv-1",
+            {
+                "status": "checkpoint_requested",
+                "requested_at": self.t0 + 5,
+                "requested_tokens": 240000,
+                "requested_step_index": 30,
+                "hard_denies": 0,
+                "thread_id": "thread-1",
+            },
+            data_dir=self.data_dir,
+        )
+        spec = stop_hook.should_arm_pre_compact(
+            {
+                "conversationId": "conv-1",
+                "rootConversationId": "conv-1",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+                "transcriptPath": str(self.transcript),
+            },
+            now_ts=self.t0 + 12,
+            config_path=self.cfg,
+            db_path=self.db_path,
+            data_dir=self.data_dir,
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        self.assertFalse(spec.get("auto_resume", False))
+        self.assertIsNone(spec.get("override_idle_seconds"))
+        self.assertEqual(
+            common.load_intra_turn_state("conv-1", data_dir=self.data_dir).get("status"),
+            "idle",
+        )
+
+    def test_pre_tool_use_hard_brake_skipped_while_background_task_running(self) -> None:
+        common.save_intra_turn_state(
+            "conv-1",
+            {
+                "status": "checkpoint_requested",
+                "requested_at": self.t0 + 5,
+                "requested_tokens": 240000,
+                "requested_step_index": 20,
+                "hard_denies": 0,
+                "thread_id": "thread-1",
+            },
+            data_dir=self.data_dir,
+        )
+        write_transcript(
+            self.transcript,
+            [
+                self._planner_step(24, 260000),
+                {
+                    "step_index": 25,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": (
+                        "Created At: 2026-12-25T07:20:00+08:00\n"
+                        "Tool is running as a background task with task id: conv-1/task-25\n"
+                        "Task Description: python3 long.py"
+                    ),
+                },
+            ],
+        )
+        tool_payload = {
+            "conversationId": "conv-1",
+            "rootConversationId": "conv-1",
+            "transcriptPath": str(self.transcript),
+            "toolCall": {"id": "tc-1", "name": "manage_task", "args": {}},
+        }
+        self.assertEqual(
+            tool_hook.evaluate_pre_tool_use(
+                tool_payload,
+                now_ts=self.t0 + 20,
+                config_path=self.cfg,
+                data_dir=self.data_dir,
+            ),
+            {},
+        )
+
+    def test_idle_watermark_isolates_orphaned_tasks_from_prior_turns_and_preserves_pending_on_not_idle(
+        self,
+    ) -> None:
+        create_mock_t3_db(self.db_path, run_status="running")
+        # Turn 1 had an orphaned RUNNING task at step 15 (e.g. cancelled turn).
+        steps = [
+            self._planner_step(14, 100000),
+            {
+                "step_index": 15,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": (
+                    "Created At: 2026-12-25T07:00:00+08:00\n"
+                    "Tool is running as a background task with task id: conv-1/task-15\n"
+                    "Task Description: sleep 999"
+                ),
+            },
+        ]
+        write_transcript(self.transcript, steps)
+
+        # Turn 1 ends cleanly -> stop_hook records idle watermark at step 15.
+        stop_hook._record_idle_watermark(
+            {
+                "conversationId": "conv-1",
+                "fullyIdle": True,
+                "transcriptPath": str(self.transcript),
+            },
+            data_dir=self.data_dir,
+        )
+        st = common.load_intra_turn_state("conv-1", data_dir=self.data_dir)
+        self.assertEqual(st.get("last_idle_step_index"), 15)
+
+        # Turn 2 starts at step 20 with 236k tokens -> orphaned step 15 must NOT block soft trigger!
+        steps.append(self._planner_step(20, 236000))
+        write_transcript(self.transcript, steps)
+        res = pre_hook.evaluate_pre_invocation(
+            {
+                "conversationId": "conv-1",
+                "rootConversationId": "conv-1",
+                "invocationNum": 2,
+                "transcriptPath": str(self.transcript),
+            },
+            now_ts=self.t0 + 60,
+            config_path=self.cfg,
+            data_dir=self.data_dir,
+            db_path=self.db_path,
+        )
+        self.assertIn("injectSteps", res)
+
+        # If Stop fires mid-turn with fullyIdle=False, watermark must NOT advance and state stays intact.
+        stop_hook._record_idle_watermark(
+            {
+                "conversationId": "conv-1",
+                "fullyIdle": False,
+                "transcriptPath": str(self.transcript),
+            },
+            data_dir=self.data_dir,
+        )
+        st_after = common.load_intra_turn_state("conv-1", data_dir=self.data_dir)
+        self.assertEqual(st_after.get("last_idle_step_index"), 15)
+        self.assertEqual(st_after.get("status"), "checkpoint_requested")
 
 
 if __name__ == "__main__":

@@ -577,6 +577,7 @@ def wait_for_compaction_complete(
     anchor_step = spec.get("last_planner_step_index")
     expected_pt_ord = spec.get("expected_provider_run_ordinal", spec.get("expected_run_ordinal"))
 
+    expected_id = f"ccg-idle-compact:{spec['thread_id']}:{spec['arm_token'][:12]}"
     while True:
         progress = inspect_compaction_progress(transcript_path, anchor_step, cfg)
         if progress["human_interrupted"]:
@@ -587,6 +588,10 @@ def wait_for_compaction_complete(
             return False, "t3_thread_not_found"
         if t3_info["archived"] or t3_info["deleted"] or t3_info["settled"] or t3_info["snoozed"]:
             return False, "thread_closed_or_snoozed"
+        if t3_info["thread_id"] != spec.get("thread_id") or not t3_info["is_conversation_provider_thread"]:
+            return False, "provider_thread_inactive"
+        if any(mid != expected_id for mid in t3_info["queued_message_ids"]):
+            return False, "queued_run"
         if t3_info["pending_runtime_requests"] > 0:
             return False, "pending_runtime_request"
         if t3_info.get("pending_merge_back_transfers", 0) > 0:
@@ -597,16 +602,21 @@ def wait_for_compaction_complete(
             expected_pt_ord is None
             or (isinstance(actual_pt_ord, int) and actual_pt_ord > int(expected_pt_ord))
         )
-        if new_run_appeared:
-            if (
-                not t3_info.get("latest_provider_run_is_automated", False)
-                and not t3_info.get("latest_provider_user_is_automated", False)
-            ):
+        # The run can be visible before its message projection. Never infer
+        # ownership from an older message while waiting for this row.
+        message_id = t3_info["latest_provider_message_id"]
+        if new_run_appeared and message_id:
+            if not t3_info["latest_provider_run_is_automated"]:
                 return False, "human_interrupted_run"
+            if t3_info["latest_provider_user_trigger"] != "idle_compaction":
+                return False, "unexpected_run"
+            if message_id != expected_id:
+                return False, "unexpected_compaction"
 
         if (
             progress["compacted"]
             and new_run_appeared
+            and message_id == expected_id
             and not t3_info.get("has_active_provider_run", t3_info["has_active_run"])
             and t3_info.get("latest_provider_run_status", t3_info["latest_run_status"]) == "completed"
         ):
@@ -796,7 +806,7 @@ def verify_ready_to_compact(
         return False, "thread_closed_or_snoozed"
     if t3_info["is_subagent"]:
         return False, "subagent_thread"
-    if t3_info.get("has_active_provider_run", t3_info["has_active_run"]):
+    if t3_info.get("has_queued_run") or t3_info.get("has_active_provider_run", t3_info["has_active_run"]):
         return False, "thread_busy"
     latest_pt_status = t3_info.get("latest_provider_run_status", t3_info["latest_run_status"])
     if latest_pt_status != "completed":
@@ -1083,7 +1093,9 @@ def run_worker(
         return 1
     thread_id = str(spec["thread_id"])
     # Reuse the exact `resolved_db` pinned during polling & verification (no re-resolution drift).
-    silent_mode = bool(cfg.get("silent_auto_pre_compact", True))
+    # An armed checkpoint needs a correlated WS dispatch even if settings
+    # changed while the timer was sleeping. CLI remains available for idle use.
+    silent_mode = bool(spec.get("auto_resume") or cfg.get("silent_auto_pre_compact", True))
     if dry_run:
         if silent_mode:
             print(
@@ -1121,7 +1133,7 @@ def run_worker(
                     data_dir=data_dir,
                 )
             return 0
-        if cfg.get("silent_send_fallback_cli", False) and res.pre_dispatch:
+        if not spec.get("auto_resume") and cfg.get("silent_send_fallback_cli") and res.pre_dispatch:
             append_log(
                 f"silent_fallback thread={thread_id} conv={conv_id} err={res.err}",
                 data_dir=data_dir,
@@ -1137,16 +1149,6 @@ def run_worker(
                 f"trigger={trigger} mode=cli_fallback rc={cli_rc} err={cli_err}",
                 data_dir=data_dir,
             )
-            if spec.get("auto_resume"):
-                if cli_rc == 0:
-                    return _handle_auto_resume(
-                        spec,
-                        Path(t3_bin),
-                        resolved_db,
-                        cfg,
-                        data_dir=data_dir,
-                    )
-                clear_intra_turn_pending(conv_id, data_dir=data_dir)
             return cli_rc
         append_log(
             f"send_failed thread={thread_id} conv={conv_id} tokens={spec.get('context_tokens')} "
@@ -1168,16 +1170,6 @@ def run_worker(
         f"trigger={trigger} mode=cli rc={cli_rc} err={cli_err}",
         data_dir=data_dir,
     )
-    if spec.get("auto_resume"):
-        if cli_rc == 0:
-            return _handle_auto_resume(
-                spec,
-                Path(t3_bin),
-                resolved_db,
-                cfg,
-                data_dir=data_dir,
-            )
-        clear_intra_turn_pending(conv_id, data_dir=data_dir)
     return cli_rc
 
 

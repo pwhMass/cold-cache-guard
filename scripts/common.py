@@ -95,6 +95,22 @@ WRAPPER_BLOCKS_RE = re.compile(
 ACTIVE_RUN_STATUSES = frozenset({"preparing", "queued", "starting", "running", "waiting"})
 ACTIVE_SUBAGENT_STATUSES = frozenset({"pending", "running", "waiting"})
 
+AGY_BG_TASK_START_RE = re.compile(
+    r"^(?:Created At:[^\n]*\n)?Tool is running as a background task with task id:\s*([^\s]+)",
+    re.MULTILINE,
+)
+AGY_BG_TASK_DESC_RE = re.compile(r"^Task Description:\s*(.*)$", re.MULTILINE)
+AGY_SYSMSG_SENDER_RE = re.compile(r"\[Message\][^\n]*\bsender=([^\s]+)")
+AGY_TASK_CLOSED_RE = re.compile(
+    r'(?:Task "([^"]+)" (?:cancelled|is not running)|cannot kill task "([^"]+)": task is not running)'
+)
+AGY_TASK_STATUS_RE = re.compile(r"^Task:\s*([^\s]+)\r?\nStatus:\s*(\w+)", re.MULTILINE)
+AGY_SUBAGENT_CREATED_RE = re.compile(
+    r'Created the following subagent:\s*\{[^{}]*"conversationId"\s*:\s*"([^"]+)"',
+    re.DOTALL,
+)
+AGY_STEP_HEADER_RE = re.compile(r"^(?:(?:Created At|Completed At):[^\n]*\n)+")
+
 
 def _apply_config_overrides(
     cfg: dict[str, Any],
@@ -679,7 +695,7 @@ def clear_intra_turn_pending(
     *,
     preserve_statuses: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Reset active checkpoint/armed status back to idle while keeping cycle rate-limit history."""
+    """Reset active checkpoint/armed status back to idle while keeping cycle history and idle step watermark."""
     if not conv_id:
         return {}
     p = intra_turn_state_path(conv_id, data_dir)
@@ -695,9 +711,31 @@ def clear_intra_turn_pending(
         st.pop("requested_step_index", None)
         st.pop("hard_denies", None)
         st.pop("armed_token", None)
+        st.pop("last_defer_reason", None)
+        st.pop("last_defer_step_index", None)
         return st
 
     return update_intra_turn_state(conv_id, _clear, data_dir=data_dir)
+
+
+def record_last_idle_step_index(
+    conv_id: str,
+    step_index: int | None,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Persist the highest transcript step index observed when a turn ended cleanly."""
+    if not conv_id or not isinstance(step_index, int):
+        return {}
+
+    def _update(st: dict[str, Any]) -> dict[str, Any]:
+        prev = st.get("last_idle_step_index")
+        if not isinstance(prev, int) or step_index > prev:
+            st["last_idle_step_index"] = step_index
+        if "status" not in st:
+            st["status"] = "idle"
+        return st
+
+    return update_intra_turn_state(conv_id, _update, data_dir=data_dir)
 
 
 def inspect_compaction_progress(
@@ -1105,10 +1143,241 @@ def inspect_codex_transcript(transcript_path: str) -> dict[str, Any] | None:
     }
 
 
+def _decode_tool_arg(raw: Any) -> Any:
+    if not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    if not s:
+        return ""
+    try:
+        return json.loads(s)
+    except Exception:  # noqa: BLE001
+        return s.strip('"\'')
+
+
+def _strip_step_headers(content: str) -> str:
+    return AGY_STEP_HEADER_RE.sub("", content or "", count=1).strip()
+
+
+def _classify_bg_task_from_tool_calls(
+    task_desc: str,
+    tool_calls: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Infer daemon/timer/cron metadata for a newly started Antigravity background task."""
+    desc = (task_desc or "").strip()
+    is_timer = desc.startswith("Timer:")
+    is_cron = desc.startswith("Cron:")
+    meta: dict[str, Any] = {
+        "is_daemon": False,
+        "is_timer": is_timer,
+        "is_cron": is_cron,
+        "timer_condition": "never",
+    }
+    if not tool_calls:
+        return meta
+
+    if is_timer or is_cron:
+        sched_calls = [tc for tc in tool_calls if isinstance(tc, dict) and tc.get("name") == "schedule"]
+        matched: dict[str, Any] | None = None
+        if len(sched_calls) == 1:
+            matched = sched_calls[0]
+        elif len(sched_calls) > 1:
+            for tc in sched_calls:
+                args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                prompt = str(_decode_tool_arg(args.get("Prompt")) or "")
+                if prompt and prompt[:40] in desc:
+                    matched = tc
+                    break
+        if matched is not None:
+            args = matched.get("args") if isinstance(matched.get("args"), dict) else {}
+            is_daemon = str(_decode_tool_arg(args.get("IsDaemon"))).strip().lower() == "true"
+            cond_raw = str(_decode_tool_arg(args.get("TimerCondition")) or "").strip()
+            meta["is_daemon"] = is_daemon
+            meta["timer_condition"] = cond_raw.lower() if cond_raw.lower() in ("any", "never") else (cond_raw or "never")
+            if _decode_tool_arg(args.get("CronExpression")):
+                meta["is_cron"] = True
+                meta["is_timer"] = False
+        return meta
+
+    cmd_calls = [tc for tc in tool_calls if isinstance(tc, dict) and tc.get("name") == "run_command"]
+    matched_cmd: dict[str, Any] | None = None
+    if len(cmd_calls) == 1:
+        matched_cmd = cmd_calls[0]
+    elif len(cmd_calls) > 1 and desc:
+        matches = []
+        for tc in cmd_calls:
+            args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            cmd_line = str(_decode_tool_arg(args.get("CommandLine")) or "").strip()
+            if cmd_line and (desc.startswith(cmd_line[:40]) or cmd_line.startswith(desc[:40])):
+                matches.append(tc)
+        if len(matches) == 1:
+            matched_cmd = matches[0]
+    if matched_cmd is not None:
+        args = matched_cmd.get("args") if isinstance(matched_cmd.get("args"), dict) else {}
+        if str(_decode_tool_arg(args.get("IsDaemon"))).strip().lower() == "true":
+            meta["is_daemon"] = True
+    return meta
+
+
+def count_active_background_work(
+    steps: list[dict[str, Any]],
+    *,
+    after_step_index: int | None = None,
+) -> dict[str, Any]:
+    """Track still-running non-daemon Antigravity background tasks and native subagents."""
+    start_pos = 0
+    for idx, st in enumerate(steps):
+        st_type_u = str(st.get("type") or "").upper()
+        if (
+            "COMPACT" in st_type_u
+            or st_type_u == "CHECKPOINT"
+            or st.get("isCompactSummary") is True
+        ):
+            start_pos = idx + 1
+
+    active_tasks: dict[str, dict[str, Any]] = {}
+    active_subagents: set[str] = set()
+    known_subagents: set[str] = set()
+    last_planner_tool_calls: list[dict[str, Any]] = []
+
+    for st in steps[start_pos:]:
+        st_idx = st.get("step_index")
+        if after_step_index is not None and isinstance(st_idx, int) and st_idx <= after_step_index:
+            continue
+
+        st_type = str(st.get("type") or "")
+        st_status = str(st.get("status") or "").upper()
+        content = str(st.get("content") or "")
+
+        if st_type == "PLANNER_RESPONSE":
+            raw_tcs = st.get("tool_calls")
+            last_planner_tool_calls = [tc for tc in raw_tcs if isinstance(tc, dict)] if isinstance(raw_tcs, list) else []
+            for tc in last_planner_tool_calls:
+                if tc.get("name") == "send_message":
+                    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    recip = str(_decode_tool_arg(args.get("Recipient")) or "").strip()
+                    if recip and recip in known_subagents:
+                        active_subagents.add(recip)
+            continue
+
+        if st_type == "SYSTEM_MESSAGE":
+            m_sender = AGY_SYSMSG_SENDER_RE.search(content)
+            sender = m_sender.group(1) if m_sender else ""
+            if sender and sender in active_tasks:
+                is_progress = "Background command is still running after " in content
+                if not is_progress:
+                    meta = active_tasks[sender]
+                    low = content.lower()
+                    is_explicit_end = any(
+                        tok in low for tok in ("finished with result", "was canceled", "was cancelled")
+                    )
+                    if not meta.get("is_cron") or is_explicit_end:
+                        active_tasks.pop(sender, None)
+            if sender:
+                for tid, meta in list(active_tasks.items()):
+                    if not meta.get("is_timer"):
+                        continue
+                    cond = meta.get("timer_condition")
+                    if cond == "any" or (cond and cond != "never" and cond == sender):
+                        active_tasks.pop(tid, None)
+            if sender and sender in active_subagents:
+                active_subagents.discard(sender)
+            if "[Notice] All your subagents" in content:
+                active_subagents.clear()
+            continue
+
+        if st_type != "GENERIC":
+            continue
+
+        # 1. Background task started (only real RUNNING steps without Completed At before start marker)
+        if st_status == "RUNNING":
+            m_start = AGY_BG_TASK_START_RE.search(content)
+            if m_start:
+                tid = m_start.group(1).strip()
+                m_desc = AGY_BG_TASK_DESC_RE.search(content)
+                desc = m_desc.group(1) if m_desc else ""
+                meta = _classify_bg_task_from_tool_calls(desc, last_planner_tool_calls)
+                if not meta["is_daemon"]:
+                    active_tasks[tid] = meta
+                continue
+
+        # Command stdout can quote task metadata. In a mixed batch the
+        # transcript does not reliably identify which call produced the text.
+        if any(tc.get("name") == "run_command" for tc in last_planner_tool_calls):
+            continue
+        body = _strip_step_headers(content)
+
+        # 2. Native subagent created
+        if body.startswith("Created the following subagent:"):
+            m_sub = AGY_SUBAGENT_CREATED_RE.search(body)
+            if m_sub:
+                sub_id = m_sub.group(1).strip()
+                if sub_id:
+                    active_subagents.add(sub_id)
+                    known_subagents.add(sub_id)
+            continue
+
+        # 3. Task explicitly killed / already finished / status check
+        if m_closed := AGY_TASK_CLOSED_RE.match(body):
+            tid = (m_closed.group(1) or m_closed.group(2) or "").strip()
+            if tid:
+                active_tasks.pop(tid, None)
+
+        m_stat = AGY_TASK_STATUS_RE.match(body)
+        if m_stat:
+            tid, t_state = m_stat.group(1).strip(), m_stat.group(2).upper()
+            if t_state != "RUNNING":
+                active_tasks.pop(tid, None)
+
+        # 4. manage_task(Action="list") authoritative snapshot
+        if body.startswith("[") and any(
+            tc.get("name") == "manage_task"
+            and isinstance(tc.get("args"), dict)
+            and _decode_tool_arg(tc["args"].get("Action")) == "list"
+            for tc in last_planner_tool_calls
+        ):
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, list) and all(
+                    isinstance(item, dict) and "taskId" in item for item in parsed
+                ):
+                    live_ids = {
+                        str(item["taskId"]).strip()
+                        for item in parsed
+                        if str(item.get("status") or "RUNNING").upper() == "RUNNING"
+                    }
+                    for tid in list(active_tasks):
+                        if tid not in live_ids:
+                            active_tasks.pop(tid, None)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 5. manage_subagents(kill / kill_all)
+        if active_subagents and any(
+            tc.get("name") == "manage_subagents" for tc in last_planner_tool_calls
+        ):
+            low_body = body.lower()
+            if "killed all" in low_body or "terminated all" in low_body or "all subagents" in low_body:
+                active_subagents.clear()
+            else:
+                for sub_id in list(active_subagents):
+                    if sub_id in body and any(w in low_body for w in ("kill", "terminat", "cancel")):
+                        active_subagents.discard(sub_id)
+
+    return {
+        "active_background_tasks": len(active_tasks),
+        "active_background_task_ids": sorted(active_tasks.keys()),
+        "active_native_subagents": len(active_subagents),
+        "active_native_subagent_ids": sorted(active_subagents),
+    }
+
+
 def inspect_transcript(
     transcript_path: str,
     *,
     provider: str = "antigravity",
+    after_step_index: int | None = None,
+    background_threshold: int | None = None,
 ) -> dict[str, Any] | None:
     if provider == "codex":
         return inspect_codex_transcript(transcript_path)
@@ -1136,6 +1405,8 @@ def inspect_transcript(
     output_tokens = int(planner.get("output_tokens") or 0)
     context_tokens = input_tokens + cache_read_tokens + output_tokens
     step_index = planner.get("step_index")
+    int_indices = [st.get("step_index") for st in steps if isinstance(st.get("step_index"), int)]
+    max_step_index = max(int_indices) if int_indices else (step_index if isinstance(step_index, int) else None)
 
     trailing = steps[planner_idx + 1 :]
     has_explicit_user = False
@@ -1155,14 +1426,30 @@ def inspect_transcript(
             has_explicit_user = True
             last_user_content = str(st.get("content") or "")
 
+    # A long tool result can push a still-running task outside the planner tail.
+    # Only expand the read when a hook could actually request a checkpoint.
+    bg_steps = steps
+    if (
+        background_threshold is not None and context_tokens >= background_threshold
+        and p.stat().st_size > SMALL_TAIL_BYTES
+        and (after_step_index is None or not int_indices or min(int_indices) > after_step_index + 1)
+    ):
+        bg_steps = _read_tail_steps(p, LARGE_TAIL_BYTES)
+    bg_work = count_active_background_work(bg_steps, after_step_index=after_step_index)
+
     return {
         "has_explicit_user_after_planner": has_explicit_user,
         "compacted_after_planner": compacted_after,
         "context_tokens": context_tokens,
         "last_planner_ts": last_ts,
         "last_planner_step_index": step_index,
+        "max_step_index": max_step_index,
         "last_planner_content": str(planner.get("content") or ""),
         "last_user_content": last_user_content,
+        "active_background_tasks": bg_work["active_background_tasks"],
+        "active_background_task_ids": bg_work["active_background_task_ids"],
+        "active_native_subagents": bg_work["active_native_subagents"],
+        "active_native_subagent_ids": bg_work["active_native_subagent_ids"],
     }
 
 
@@ -1343,6 +1630,14 @@ def inspect_t3_thread(
                 except Exception:  # noqa: BLE001
                     pass
             text = str(search_text or obj.get("text") or "").strip()
+            # T3 can persist a server-dispatched CCG command as createdBy=user.
+            ccg_compact = (
+                obj.get("creationSource") == "server"
+                and text == "/compact"
+                and not obj.get("attachments")
+                and re.fullmatch(rf"ccg-idle-compact:{re.escape(thread_id)}:[0-9a-f]{{12}}", str(msg_id))
+                is not None
+            )
             trigger = "user"
             if obj.get("scheduledTaskId"):
                 trigger = "scheduled_task"
@@ -1350,7 +1645,7 @@ def inspect_t3_thread(
                 trigger = "delegated_completion"
             elif obj.get("notification") is not None:
                 trigger = "notification"
-            elif obj.get("idleCompaction") is not None or (
+            elif ccg_compact or obj.get("idleCompaction") is not None or (
                 obj.get("createdBy") == "agent"
                 and obj.get("creationSource") == "server"
                 and text.lower() == "/compact"
@@ -1444,6 +1739,7 @@ def inspect_t3_thread(
                 "is_scheduled_fresh": is_sched_fresh,
                 "cancelled_before_start": cancelled_before_start,
                 "completed_at_ts": completed_at_ts,
+                "message_id": r_obj.get("userMessageId") or (u_msg or {}).get("message_id"),
                 "has_any_msg": bool(run_msgs),
                 "has_human_msg": has_human_msg,
                 "human_activity_ts": human_activity_ts,
@@ -1519,6 +1815,14 @@ def inspect_t3_thread(
             r["status"] in ACTIVE_RUN_STATUSES and r["provider_thread_id"] != provider_thread_id
             for r in runs_parsed
         )
+        # A follow-up can leave the queue before T3 binds it to a provider.
+        queued_message_ids = [
+            r["message_id"] for r in runs_parsed
+            if not r["is_scheduled_fresh"] and (
+                r["status"] == "queued"
+                or (not r["provider_thread_id"] and r["status"] in ACTIVE_RUN_STATUSES)
+            )
+        ]
         latest_run = runs_parsed[0] if runs_parsed else None
         latest_run_ordinal = latest_run["ordinal"] if latest_run else None
         latest_run_status = latest_run["status"] if latest_run else None
@@ -1560,6 +1864,7 @@ def inspect_t3_thread(
         }
         running_app_owned_count = 0
         running_provider_native_count = 0
+        running_provider_native_provider_count = 0
         pending_delivery_subagent_count = 0
         claimed_delivery_subagent_count = 0
         running_app_owned_provider_count = 0
@@ -1574,6 +1879,8 @@ def inspect_t3_thread(
                 is_active = True
                 if orig_val == "provider_native":
                     running_provider_native_count += 1
+                    if not is_side:
+                        running_provider_native_provider_count += 1
                 else:
                     running_app_owned_count += 1
                     if not is_side:
@@ -1668,6 +1975,8 @@ def inspect_t3_thread(
             "has_active_run": has_active_run,
             "has_active_provider_run": has_active_provider_run,
             "has_active_side_run": has_active_side_run,
+            "queued_message_ids": queued_message_ids,
+            "has_queued_run": bool(queued_message_ids),
             "latest_run_ordinal": latest_run_ordinal,
             "latest_run_status": latest_run_status,
             "last_provider_run_ordinal": last_run_ordinal,
@@ -1679,6 +1988,7 @@ def inspect_t3_thread(
             "running_app_owned_subagents": int(running_app_owned_count),
             "running_app_owned_provider_subagents": int(running_app_owned_provider_count),
             "running_provider_native_subagents": int(running_provider_native_count),
+            "running_provider_native_provider_subagents": int(running_provider_native_provider_count),
             "pending_delivery_subagents": int(pending_delivery_subagent_count),
             "pending_delivery_provider_subagents": int(pending_delivery_provider_count),
             "claimed_delivery_subagents": int(claimed_delivery_subagent_count),
@@ -1688,6 +1998,10 @@ def inspect_t3_thread(
             "latest_user_text": latest_user_text.strip(),
             "latest_provider_user_text": latest_provider_user_text.strip(),
             "latest_provider_user_trigger": latest_provider_user_trigger,
+            "latest_provider_message_id": (
+                latest_pt_run["user_msg"]["message_id"]
+                if latest_pt_run and latest_pt_run["user_msg"] else None
+            ),
             "latest_provider_run_is_automated": latest_provider_run_is_automated,
             "latest_provider_user_is_automated": latest_provider_user_is_automated,
             "last_human_provider_run_ts": last_human_provider_run_ts,

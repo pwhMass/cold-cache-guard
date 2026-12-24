@@ -139,6 +139,10 @@ python3 install.py --uninstall
 
 ## 安全机制与排障
 
+Antigravity 轮内压缩会等后台任务和子代理结束，排队消息优先。只有本次发送的 `/compact` 对应的运行完成、摘要生成且用户没有接管时，插件才发送续跑提示。切换模型提供方后，旧会话不会自动续跑。
+
+轮内续跑依赖 WebSocket 指定消息 ID。设为 `silent_auto_pre_compact=false` 时仅保留空闲压缩，`silent_send_fallback_cli` 也只适用于空闲压缩。若日志出现 `send_failed`，请查看错误并手动继续未完成的任务。
+
 - **只读 SQLite**：通过标准 URI `?mode=ro` 只读访问 `statev2.sqlite`，不写入 T3 数据库。
 - **最小权限临时凭证**：仅连接 loopback `server-runtime.json` origin，禁用 HTTP 重定向，令牌用完立即 `revoke`，日志自动脱敏。
 - **审计日志**：默认位于 `$PLUGIN_DATA/pre_compact.log`（若未设置 `PLUGIN_DATA` 则在插件目录 `.state/pre_compact.log`）。

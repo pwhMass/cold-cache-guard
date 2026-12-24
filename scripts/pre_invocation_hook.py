@@ -94,6 +94,10 @@ def _evaluate_intra_turn_soft_trigger(
     if not transcript_path:
         return {}
 
+    # CLI sends cannot carry the message ID needed to verify a safe resume.
+    if not cfg["silent_auto_pre_compact"]:
+        return {}
+
     # Debounce: only inject once per turn while checkpoint_requested is already active.
     state = load_intra_turn_state(conv_id, data_dir=data_dir)
     if state.get("status") == "checkpoint_requested":
@@ -111,13 +115,53 @@ def _evaluate_intra_turn_soft_trigger(
     if len(recent_cycles) >= max_cycles:
         return {}
 
-    info = inspect_transcript(transcript_path)
+    info = inspect_transcript(
+        transcript_path,
+        background_threshold=int(cfg["intra_turn_soft_tokens"]),
+        after_step_index=state.get("last_idle_step_index")
+        if isinstance(state.get("last_idle_step_index"), int)
+        else None,
+    )
     if info is None or info["compacted_after_planner"]:
         return {}
 
     context_tokens = int(info["context_tokens"])
     soft_tokens = int(cfg["intra_turn_soft_tokens"])
     if context_tokens < soft_tokens:
+        return {}
+
+    def _log_defer(reason: str, thread_id: str = "") -> None:
+        step_idx = info.get("last_planner_step_index")
+        if (
+            state.get("last_defer_reason") == reason
+            and state.get("last_defer_step_index") == step_idx
+        ):
+            return
+
+        def _mark_defer(st: dict[str, Any]) -> dict[str, Any]:
+            st["last_defer_reason"] = reason
+            st["last_defer_step_index"] = step_idx
+            return st
+
+        update_intra_turn_state(conv_id, _mark_defer, data_dir=data_dir)
+        append_log(
+            f"intra_turn_soft_deferred thread={thread_id} conv={conv_id} "
+            f"tokens={context_tokens} reason={reason}",
+            data_dir=data_dir,
+        )
+
+    # Defer while Antigravity background tasks or native subagents are still active in
+    # this turn: AGY will reactively wake the model in the same turn instead of ending
+    # at Stop(fullyIdle=True), which would leak a dangling [AUTO-COMPACT CHECKPOINT].
+    active_bg_tasks = int(info.get("active_background_tasks") or 0)
+    active_native_subs = int(info.get("active_native_subagents") or 0)
+    if active_bg_tasks > 0 or active_native_subs > 0:
+        reasons = []
+        if active_bg_tasks > 0:
+            reasons.append(f"background_tasks({active_bg_tasks})")
+        if active_native_subs > 0:
+            reasons.append(f"native_subagents({active_native_subs})")
+        _log_defer(",".join(reasons))
         return {}
 
     if resolve_t3_bin(cfg) is None:
@@ -141,15 +185,23 @@ def _evaluate_intra_turn_soft_trigger(
         return {}
     if t3_info["is_subagent"] or t3_info["pending_runtime_requests"] > 0:
         return {}
+    if t3_info.get("has_queued_run"):
+        _log_defer("queued_run", str(t3_info.get("thread_id") or ""))
+        return {}
     running_provider_subs = t3_info.get(
         "running_app_owned_provider_subagents",
         t3_info.get("running_app_owned_subagents", t3_info.get("running_subagents", 0)),
+    )
+    running_native_subs = t3_info.get(
+        "running_provider_native_provider_subagents",
+        t3_info.get("running_provider_native_subagents", 0),
     )
     pending_deliv_subs = t3_info.get(
         "pending_delivery_provider_subagents",
         t3_info.get("pending_delivery_subagents", 0),
     )
-    if running_provider_subs > 0 or pending_deliv_subs > 0:
+    if running_provider_subs > 0 or running_native_subs > 0 or pending_deliv_subs > 0:
+        _log_defer("running_subagents", str(t3_info.get("thread_id") or ""))
         return {}
 
     def _mark_requested(st: dict[str, Any]) -> dict[str, Any]:
@@ -160,6 +212,8 @@ def _evaluate_intra_turn_soft_trigger(
         st["hard_denies"] = 0
         st["thread_id"] = t3_info["thread_id"]
         st["completed_cycles"] = recent_cycles
+        st.pop("last_defer_reason", None)
+        st.pop("last_defer_step_index", None)
         return st
 
     update_intra_turn_state(conv_id, _mark_requested, data_dir=data_dir)

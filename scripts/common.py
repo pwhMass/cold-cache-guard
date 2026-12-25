@@ -397,7 +397,7 @@ def effective_arm_min_tokens(cfg: dict[str, Any]) -> int:
 def can_compact_with_delegates(
     cfg: dict[str, Any], info: dict[str, Any], tokens: int, *, provider: str = "antigravity"
 ) -> bool:
-    """Only independent T3 children can outlive a parent checkpoint."""
+    """Check running T3 children only. The worker verifies all deliveries before sending."""
     children = info.get("running_delegate_ids") or []
     return bool(
         provider == "antigravity"
@@ -405,7 +405,8 @@ def can_compact_with_delegates(
         and cfg["silent_auto_pre_compact"]
         and tokens >= cfg["intra_turn_soft_tokens"]
         and children
-        and len(children) == info.get("active_provider_subagents")
+        and len(children) == info.get("running_app_owned_provider_subagents")
+        and not info.get("pending_delivery_provider_subagents")
         and not info.get("active_side_subagents")
     )
 
@@ -710,6 +711,7 @@ def clear_intra_turn_pending(
     data_dir: Path | None = None,
     *,
     preserve_statuses: tuple[str, ...] = (),
+    expected_token: str | None = None,
 ) -> dict[str, Any]:
     """Reset active checkpoint/armed status back to idle while keeping cycle history and idle step watermark."""
     if not conv_id:
@@ -719,6 +721,8 @@ def clear_intra_turn_pending(
         return {}
 
     def _clear(st: dict[str, Any]) -> dict[str, Any]:
+        if expected_token is not None and st.get("armed_token") != expected_token:
+            return st
         if st.get("status") in preserve_statuses:
             return st
         st["status"] = "idle"
@@ -1669,6 +1673,12 @@ def inspect_t3_thread(
                 and not obj.get("attachments")
             ):
                 trigger = "idle_compaction"
+            elif (
+                obj.get("creationSource") == "server"
+                and not obj.get("attachments")
+                and re.fullmatch(rf"ccg-auto-resume:{re.escape(thread_id)}:[0-9a-f]{{12}}", str(msg_id))
+            ):
+                trigger = "auto_resume"
             elif obj.get("createdBy") not in (None, "", "user"):
                 trigger = "automated"
             return {
@@ -1889,6 +1899,7 @@ def inspect_t3_thread(
         running_provider_native_provider_count = 0
         pending_delivery_subagent_count = 0
         claimed_delivery_subagent_count = 0
+        claimed_delivery_provider_count = 0
         running_app_owned_provider_count = 0
         pending_delivery_provider_count = 0
         active_provider_subagent_count = 0
@@ -1918,6 +1929,8 @@ def inspect_t3_thread(
             elif orig_val == "app_owned" and deliv_val == "claimed":
                 is_active = True
                 claimed_delivery_subagent_count += 1
+                if not is_side:
+                    claimed_delivery_provider_count += 1
             if is_active:
                 if is_side:
                     active_side_subagent_count += 1
@@ -2017,6 +2030,7 @@ def inspect_t3_thread(
             "pending_delivery_subagents": int(pending_delivery_subagent_count),
             "pending_delivery_provider_subagents": int(pending_delivery_provider_count),
             "claimed_delivery_subagents": int(claimed_delivery_subagent_count),
+            "claimed_delivery_provider_subagents": claimed_delivery_provider_count,
             "active_subagents": int(active_subagent_count),
             "running_delegate_ids": running_delegate_ids,
             "active_provider_subagents": int(active_provider_subagent_count),

@@ -368,7 +368,7 @@ class IntraTurnAutoCompactTests(unittest.TestCase):
         info = common.inspect_t3_thread(self.db_path, "conv-1")
         with mock.patch.object(worker, "inspect_t3_thread", side_effect=[
             dict(info, pending_delivery_provider_subagents=1),
-            dict(info, claimed_delivery_subagents=1),
+            dict(info, claimed_delivery_provider_subagents=1),
             dict(info, latest_provider_run_ordinal=6, latest_provider_user_trigger="delegated_completion"),
         ]), mock.patch.object(worker.time, "sleep") as sleep:
             self.assertEqual(worker.wait_for_compaction_complete(spec, self.db_path, cfg),
@@ -908,6 +908,68 @@ class IntraTurnAutoCompactTests(unittest.TestCase):
             self.assertEqual(worker.verify_ready_to_compact(spec, now_ts=self.t0 + 5, **opts),
                              (False, "active_subagents"))
 
+    def test_claimed_sibling_and_lagging_native_do_not_discard_checkpoint(self):
+        create_mock_t3_db(self.db_path, run_ordinal=4, active_subagent=True)
+        con = sqlite3.connect(self.db_path)
+        self.addCleanup(con.close)
+        insert = ("INSERT INTO orchestration_v2_projection_subagents "
+                  "(subagent_id, thread_id, run_id, origin, status, completion_delivery_state) "
+                  "VALUES (?, 'thread-1', 'run-4', ?, ?, ?)")
+        con.execute(insert, ("prior", "app_owned", "completed", "claimed"))
+        con.commit()
+        opts = dict(config_path=self.cfg, data_dir=self.data_dir, db_path=self.db_path)
+        payload = dict(conversationId="conv-1", invocationNum=2, fullyIdle=True,
+                       transcriptPath=str(self.transcript))
+        write_transcript(self.transcript, [self._planner_step(30, 240000)])
+        self.assertIn("injectSteps", pre_hook.evaluate_pre_invocation(payload, now_ts=self.t0, **opts))
+        con.execute(insert, ("native", "provider_native", "running", None))
+        con.commit()
+        write_transcript(self.transcript, [
+            self._planner_step(31, 241000, content=common.CHECKPOINT_RESUME_MARKER)])
+        spec = stop_hook.should_arm_pre_compact(payload, now_ts=self.t0 + 1, **opts)
+        self.assertTrue(spec["auto_resume"])
+        common.write_armed_timer("conv-1", spec, data_dir=self.data_dir)
+        for child in ("prior", "native"):
+            self.assertEqual(worker.verify_ready_to_compact(spec, now_ts=self.t0 + 4, **opts),
+                             (False, "active_subagents"))
+            con.execute("DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id=?", (child,))
+            con.commit()
+        self.assertEqual(worker.verify_ready_to_compact(spec, now_ts=self.t0 + 6, **opts),
+                         (True, "ok_intra_turn_checkpoint"))
+
+    def test_resume_rechecks_after_ws_setup_before_sending_and_revokes(self):
+        (self.tmp / "server-runtime.json").write_text(json.dumps({"origin": "http://127.0.0.1:3773"}))
+        spec = dict(conversation_id="conv-1", thread_id="thread-1", arm_token="0123456789ab",
+                    transcript_path=str(self.transcript), expected_provider_run_ordinal=4,
+                    last_planner_step_index=30)
+        write_transcript(self.transcript, [dict(step_index=31, type="CHECKPOINT", status="DONE")])
+        create_mock_t3_db(self.db_path, run_ordinal=5)
+        info = common.inspect_t3_thread(self.db_path, "conv-1")
+        info.update(latest_provider_message_id="ccg-idle-compact:thread-1:0123456789ab",
+                    latest_provider_user_trigger="idle_compaction", latest_provider_run_is_automated=True)
+        sent = []
+        def ws(*args, on_before_send, **kwargs):
+            on_before_send()
+            sent.append(True)
+            return {"exit": {"_tag": "Success"}}
+
+        for change in [dict(pending_delivery_provider_subagents=1), dict(queued_message_ids=["human"])]:
+            with (
+                mock.patch.object(worker, "inspect_t3_thread", side_effect=[info, {**info, **change}]),
+                mock.patch.object(worker.subprocess, "run", return_value=mock.Mock(
+                    returncode=0, stdout='{"sessionId":"fake-session","token":"fake-token"}')) as cli,
+                mock.patch.object(worker.urllib.request, "build_opener") as opener,
+                mock.patch.object(worker, "_ws_rpc_call", side_effect=ws) as rpc,
+                mock.patch.object(worker.time, "sleep", side_effect=AssertionError("unexpected sleep")),
+            ):
+                opener.return_value.open.return_value.__enter__.return_value.read.return_value = b'{"ticket":"fake"}'
+                worker._handle_auto_resume(spec, self.t3_bin, self.db_path, common.load_config(self.cfg),
+                                           data_dir=self.data_dir)
+                rpc.assert_called_once()
+                self.assertIn("revoke", cli.call_args.args[0])
+                self.assertEqual(sent, [])
+                self.assertIn("resume_superseded", (self.data_dir / "pre_compact.log").read_text())
+
     def test_worker_compacts_and_resumes_once_while_t3_child_is_still_running(self):
         create_mock_t3_db(self.db_path, run_ordinal=4, active_subagent=True)
         opts = dict(config_path=self.cfg, data_dir=self.data_dir)
@@ -922,6 +984,8 @@ class IntraTurnAutoCompactTests(unittest.TestCase):
         sent = []
 
         def send(*args, message_id, text, **kwargs):
+            if text != "/compact":
+                kwargs["before_send"]()
             sent.append(text)
             if text == "/compact":
                 con = sqlite3.connect(self.db_path)
@@ -948,6 +1012,51 @@ class IntraTurnAutoCompactTests(unittest.TestCase):
         self.assertEqual(sent, ["/compact", spec["resume_prompt"]])
         self.assertIn("sub-1", sent[1])
         self.assertEqual(common.inspect_t3_thread(self.db_path, "conv-1")["running_delegate_ids"], ["sub-1"])
+
+    def test_old_worker_cannot_clear_replacement_checkpoint(self):
+        common.save_intra_turn_state("conv-1", dict(status="compact_armed", armed_token="new"),
+                                     data_dir=self.data_dir)
+        state = common.clear_intra_turn_pending("conv-1", self.data_dir, expected_token="old")
+        self.assertEqual(state["armed_token"], "new")
+        self.assertEqual(state["status"], "compact_armed")
+
+    def test_resume_message_is_automated_only_with_server_source(self):
+        create_mock_t3_db(self.db_path, run_status="running")
+        con = sqlite3.connect(self.db_path)
+        self.addCleanup(con.close)
+        for source in ("server", "client"):
+            con.execute("UPDATE orchestration_v2_projection_messages SET message_id=?, payload_json=?",
+                        ("ccg-auto-resume:thread-1:0123456789ab",
+                         json.dumps(dict(createdBy="user", creationSource=source))))
+            con.commit()
+            info = common.inspect_t3_thread(self.db_path, "conv-1")
+            self.assertEqual(info["latest_provider_run_is_automated"], source == "server")
+
+    def test_native_drain_requires_eligible_parent(self):
+        write_transcript(self.transcript, [
+            self._planner_step(30, 260000),
+            dict(step_index=31, type="GENERIC", status="RUNNING",
+                 content="Tool is running as a background task with task id: conv-1/task-31")])
+        for options in (dict(is_subagent=True), dict(conv_id="unrelated"), dict(pending_request=True)):
+            create_mock_t3_db(self.db_path, **options)
+            result = pre_hook.evaluate_pre_invocation(
+                dict(conversationId="conv-1", rootConversationId="conv-1", invocationNum=2,
+                     transcriptPath=str(self.transcript)), now_ts=self.t0, config_path=self.cfg,
+                data_dir=self.data_dir, db_path=self.db_path)
+            self.assertEqual(result, {})
+            self.assertFalse(common.load_intra_turn_state("conv-1", data_dir=self.data_dir).get("drain_requested"))
+
+    def test_high_context_idle_compaction_keeps_delegate_but_never_resumes(self):
+        create_mock_t3_db(self.db_path, active_subagent=True)
+        write_transcript(self.transcript, [self._planner_step(30, 240000)])
+        opts = dict(config_path=self.cfg, data_dir=self.data_dir, db_path=self.db_path)
+        spec = stop_hook.should_arm_pre_compact(
+            dict(conversationId="conv-1", fullyIdle=True, transcriptPath=str(self.transcript)),
+            now_ts=self.t0, **opts)
+        self.assertFalse(spec.get("auto_resume"))
+        common.write_armed_timer("conv-1", spec, data_dir=self.data_dir)
+        self.assertEqual(worker.verify_ready_to_compact(spec, now_ts=self.t0 + 46, **opts),
+                         (True, "ok_critical_context"))
 
     def test_hard_threshold_requests_native_drain_once_then_checkpoints(self):
         create_mock_t3_db(self.db_path, run_status="running")

@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from common import (
     CONFIG_PATH,
@@ -337,6 +337,7 @@ def _dispatch_t3_ws_message(
     text: str,
     session_label: str,
     idle_compaction: str | None = None,
+    before_send: Callable[[], None] | None = None,
     timeout_s: float = T3_SEND_TIMEOUT_SECONDS,
 ) -> SilentDispatchResult:
     """Dispatch a `message.dispatch` command via T3's official local WebSocket RPC."""
@@ -449,6 +450,8 @@ def _dispatch_t3_ws_message(
 
                 def _mark_dispatched() -> None:
                     nonlocal pre_dispatch
+                    if before_send is not None:
+                        before_send()
                     pre_dispatch = False
 
                 rpc_resp = _ws_rpc_call(
@@ -541,6 +544,7 @@ def dispatch_auto_resume(
     arm_token: str,
     resume_prompt: str,
     *,
+    before_send: Callable[[], None],
     timeout_s: float = T3_SEND_TIMEOUT_SECONDS,
 ) -> SilentDispatchResult:
     """Dispatch automated continuation turn after intra-turn auto-compaction finishes."""
@@ -553,6 +557,7 @@ def dispatch_auto_resume(
         message_id=f"ccg-auto-resume:{thread_id}:{token_slug}",
         text=resume_prompt,
         session_label="cold-cache-guard-resume",
+        before_send=before_send,
         idle_compaction=None,
         timeout_s=timeout_s,
     )
@@ -572,7 +577,7 @@ def wait_for_compaction_complete(
         if timeout_s is None
         else float(timeout_s)
     )
-    deadline = time.monotonic() + max(1.0, max_wait)
+    deadline = time.monotonic() + max(0.0, max_wait)
     conv_id = str(spec.get("conversation_id") or "")
     transcript_path = str(spec.get("transcript_path") or "")
     anchor_step = spec.get("last_planner_step_index")
@@ -620,7 +625,7 @@ def wait_for_compaction_complete(
             and message_id == expected_id
             # Let delivery settle. A new wakeup run supersedes this resume.
             and not t3_info.get("pending_delivery_provider_subagents")
-            and not t3_info.get("claimed_delivery_subagents")
+            and not t3_info.get("claimed_delivery_provider_subagents")
             and not t3_info.get("has_active_provider_run", t3_info["has_active_run"])
             and t3_info.get("latest_provider_run_status", t3_info["latest_run_status"]) == "completed"
         ):
@@ -825,6 +830,8 @@ def verify_ready_to_compact(
         return False, "pending_merge_back_transfer"
     if t3_info.get("active_provider_subagents", t3_info["active_subagents"]) > 0 and not (
         can_compact_with_delegates(cfg, t3_info, t_info["context_tokens"], provider=provider)
+        and not t3_info.get("claimed_delivery_provider_subagents")
+        and not t3_info.get("running_provider_native_provider_subagents")
     ):
         return False, "active_subagents"
     latest_pt_user = t3_info.get("latest_provider_user_text", t3_info["latest_user_text"])
@@ -1034,7 +1041,7 @@ def run_worker(
             and now is not None
             and (now - armed_at) < INTRA_TURN_SQLITE_RACE_GRACE_SECONDS
             and (
-                reason == "thread_busy"
+                reason in ("thread_busy", "active_subagents")
                 or reason.startswith("latest_run_status:running")
                 or reason.startswith("latest_run_status:starting")
                 or reason.startswith("latest_run_status:waiting")
@@ -1193,7 +1200,7 @@ def _handle_auto_resume(
     token = str(spec["arm_token"])
     ok, wait_reason = wait_for_compaction_complete(spec, resolved_db, cfg)
     if not ok:
-        clear_intra_turn_pending(conv_id, data_dir=data_dir)
+        clear_intra_turn_pending(conv_id, data_dir=data_dir, expected_token=token)
         append_log(
             f"auto_resume_aborted thread={thread_id} conv={conv_id} reason={wait_reason}",
             data_dir=data_dir,
@@ -1204,8 +1211,14 @@ def _handle_auto_resume(
         spec.get("resume_prompt") or cfg.get("intra_turn_resume_prompt") or ""
     ).strip()
     if not resume_prompt:
-        clear_intra_turn_pending(conv_id, data_dir=data_dir)
+        clear_intra_turn_pending(conv_id, data_dir=data_dir, expected_token=token)
         return 0
+
+    def recheck_resume() -> None:
+        # Revalidate after auth and WS setup, immediately before writing the frame.
+        ready, reason = wait_for_compaction_complete(spec, resolved_db, cfg, timeout_s=0)
+        if not ready:
+            raise RuntimeError(f"resume_superseded:{reason}")
 
     res = dispatch_auto_resume(
         t3_bin,
@@ -1213,6 +1226,7 @@ def _handle_auto_resume(
         thread_id,
         token,
         resume_prompt,
+        before_send=recheck_resume,
         timeout_s=T3_SEND_TIMEOUT_SECONDS,
     )
     if res.revoke_err:
@@ -1225,12 +1239,15 @@ def _handle_auto_resume(
     window_s = int(cfg["intra_turn_cycle_window_seconds"])
 
     def _record_done(st: dict[str, Any]) -> dict[str, Any]:
+        if st.get("armed_token", token) != token or st.get("status") == "checkpoint_requested":
+            return st
         st["status"] = "idle"
         st.pop("requested_at", None)
         st.pop("requested_tokens", None)
         st.pop("requested_step_index", None)
         st.pop("hard_denies", None)
         st.pop("armed_token", None)
+        st.pop("drain_requested", None)
         raw_cycles = st.get("completed_cycles")
         cycles = [
             float(ts)

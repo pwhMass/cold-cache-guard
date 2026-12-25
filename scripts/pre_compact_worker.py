@@ -1083,7 +1083,7 @@ def run_worker(
         # Clean up our own token file if it is still ours.
         clear_armed_timer(conv_id, data_dir=data_dir, expected_token=token)
         if spec.get("auto_resume"):
-            clear_intra_turn_pending(conv_id, data_dir=data_dir)
+            clear_intra_turn_pending(conv_id, data_dir=data_dir, expected_token=token)
         append_log(
             f"skip thread={spec.get('thread_id')} conv={conv_id} reason={reason}",
             data_dir=data_dir,
@@ -1169,7 +1169,7 @@ def run_worker(
             data_dir=data_dir,
         )
         if spec.get("auto_resume"):
-            clear_intra_turn_pending(conv_id, data_dir=data_dir)
+            clear_intra_turn_pending(conv_id, data_dir=data_dir, expected_token=token)
         return res.rc
 
     cli_rc, cli_err = dispatch_cli_compact(

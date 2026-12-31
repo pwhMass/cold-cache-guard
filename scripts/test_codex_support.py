@@ -248,6 +248,35 @@ class CodexSupportTests(unittest.TestCase):
             self.assertTrue(info2["compacted_after_planner"])
             self.assertTrue(info2["has_explicit_user_after_planner"])
 
+    def test_inline_warning_for_each_block_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tx, cfg, db = root / "rollout.jsonl", root / "guard.json", root / "state.sqlite"
+            _create_t3_codex_db(db, session_id="sess-1", automated_msg=False, is_subagent=False)
+            cfg.write_text(json.dumps({"enabled": True, "codex": {"bypass_window_seconds": 123}}))
+            _write_codex_rollout(tx, last_ts=1800000000.0, input_tokens=180000,
+                                 cached_tokens=175000, output_tokens=400)
+
+            def submit(text, seconds):
+                payload = {"session_id": "sess-1", "transcript_path": str(tx), "prompt": text}
+                result = codex_user_prompt_submit_hook.evaluate_codex_user_prompt_submit(
+                    payload, now_ts=1800000000.0 + seconds, config_path=cfg,
+                    data_dir=root / "state", db_path=db)
+                self.assertEqual(payload["prompt"], text)
+                return result
+
+            self.assertEqual(submit("private-original", 30), {})
+            for i, text in enumerate(("private-original", "private-second", "private-third")):
+                result = submit(text, 4200 + i)
+                self.assertEqual(result["decision"], "block")
+                self.assertIn("COLD_CACHE_GUARD", result["reason"])
+                for part in ("消息未发送给模型", "冷缓存", "123 秒", "重发", "继续", "/compact", "不会自动重发原文"):
+                    self.assertIn(part, result["systemMessage"])
+                self.assertNotIn("private-", json.dumps(result))
+            self.assertEqual(submit("private-third", 4204), {})
+            self.assertIn("systemMessage", submit("again", 4300))
+            self.assertEqual(submit("继续", 4301), {})
+
     def test_user_prompt_submit_blocks_cold_large_and_bypasses_on_resend_or_confirm(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

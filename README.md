@@ -33,7 +33,8 @@
 - **休眠 / 繁忙保护**：到期后二次核验 SQLite 与 transcript——电脑休眠超窗自动放弃；运行中子代理或 `fresh_session` 定时任务按配置安全顺延或抢占前提前压缩。
 - **官方本地静默通道**：通过 `t3 auth session issue` 签发临时最小权限令牌，经本地 loopback WebSocket RPC 发送带 `idleCompaction: "beforeCacheExpires"` 的 `/compact`，完成后立即 `revoke` 令牌，不产生完成弹窗/提示音/未读红点。
 
-### 3. 冷缓存 0-token 熔断兜底（`PreInvocation`）
+### 3. 冷缓存 0-token 熔断兜底（`PreInvocation` 与 `UserPromptSubmit`）
+- Codex 拦截时保留 `decision: block` 和 `reason`，同时通过 `systemMessage` 在 T3 会话内逐次提示「消息未发送给模型」。原文保留在用户消息里，保护脚本只记指纹。回复“继续”只放行该回复，需要发送原文时请重发。
 - 若因休眠/重启错过热压缩，回来时线程仍 `≥ min_context_tokens` 且空闲 `≥ 60 分钟`：
   - 在调用模型前直接拦截（0 token 消耗、0 秒等待）；
   - 自动放行 `/compact`、`/handoff`、`/clear`、`/reset` 以及定时任务/子代理完成唤醒；

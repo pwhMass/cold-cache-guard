@@ -182,7 +182,16 @@ def evaluate_codex_user_prompt_submit(
         f"只追问 1 轮或想先答完再趁热 /compact，请在 {bypass_window}s 内重发同一消息（或直接回复“继续” / 以 !force 开头）；"
         f"若确认后续还要多轮深挖也可直接发 /compact（会付 1 次冷读）。"
     )
+    # T3 renders warning entries (systemMessage) as inline system notices.
+    # A blocked turn's feedback (reason) alone is invisible in that timeline.
+    notice = (
+        f"⚠️ 消息未发送给模型 · 冷缓存保护（412）\n"
+        f"上下文约 {tokens_fmt} tokens，已空闲 {idle_fmt}，缓存可能已失效，发送可能触发全量重算。\n"
+        f"要发送原文，请在 {bypass_window} 秒内重发上一条消息。"
+        "也可先用 /compact 压缩后重发。窗口内回复“继续”只放行这次回复，不会自动重发原文。"
+    )
     return {
+        "systemMessage": notice,
         "decision": "block",
         "reason": reason,
     }

@@ -1765,6 +1765,9 @@ def inspect_t3_thread(
                 "fresh_context": fresh_context,
                 "is_scheduled_fresh": is_sched_fresh,
                 "cancelled_before_start": cancelled_before_start,
+                "withdrawn_queue": (
+                    status == "cancelled" and "startedAt" in r_obj and r_obj["startedAt"] is None
+                ),
                 "completed_at_ts": completed_at_ts,
                 "message_id": r_obj.get("userMessageId") or (u_msg or {}).get("message_id"),
                 "has_any_msg": bool(run_msgs),
@@ -1855,6 +1858,11 @@ def inspect_t3_thread(
         latest_run_status = latest_run["status"] if latest_run else None
 
         pt_runs = runs_by_pt.get(provider_thread_id, [])
+        # Codex can assign a higher ordinal to a queued follow-up withdrawn
+        # before the current turn finishes. It never entered the model context.
+        # Keep raw thread history and all busy/queue checks above intact.
+        if driver == "codex":
+            pt_runs = [r for r in pt_runs if not r["withdrawn_queue"]]
         latest_pt_run = pt_runs[0] if pt_runs else None
         latest_provider_run_ordinal = (
             latest_pt_run["ordinal"] if latest_pt_run else last_run_ordinal

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -443,6 +444,46 @@ class CodexSupportTests(unittest.TestCase):
             )
             self.assertFalse(ready_late)
             self.assertTrue(reason_late.startswith("cache_likely_already_cold:"))
+
+    def test_codex_cancelled_queue_does_not_mask_completed_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db, tx, cfg = root / "state.sqlite", root / "rollout.jsonl", root / "cfg.json"
+            t0 = 1_800_000_000.0
+            cfg.write_text(json.dumps({"t3_bin": sys.executable}))
+            _write_codex_rollout(tx, last_ts=t0, input_tokens=155000, cached_tokens=140000, output_tokens=452)
+            _create_t3_codex_db(db, session_id="sess-q", run_status="running")
+            with closing(sqlite3.connect(db)) as con, con:
+                con.execute("UPDATE orchestration_v2_projection_runs SET completed_at=NULL")
+                for n in (4, 5):
+                    con.execute(
+                        "INSERT INTO orchestration_v2_projection_runs VALUES "
+                        "(?, 't3-codex-thread-1', ?, 'cancelled', 'provider-thread:codex:1', ?, ?, ?)",
+                        (f"q{n}", n, _iso(t0-90), _iso(t0-60), '{"startedAt":null}'),
+                    )
+            kwargs = dict(config_path=cfg, db_path=db, data_dir=root / "data")
+            spec = codex_stop_hook.should_arm_codex_pre_compact(
+                {"session_id": "sess-q", "transcript_path": str(tx)}, now_ts=t0+1, **kwargs)
+            assert spec is not None
+            self.assertEqual(spec["expected_provider_run_ordinal"], 3)
+            common.write_armed_timer("sess-q", spec, data_dir=kwargs["data_dir"])
+
+            def check():
+                return pre_compact_worker.verify_ready_to_compact(spec, now_ts=t0+2400, **kwargs)
+
+            self.assertFalse(check()[0])
+            with closing(sqlite3.connect(db)) as con, con:
+                con.execute("UPDATE orchestration_v2_projection_runs SET status='completed', "
+                            "completed_at=? WHERE ordinal=3", (_iso(t0),))
+            self.assertEqual(check(), (True, "ok"))
+            for status, data in (("cancelled", {"startedAt": _iso(t0-80)}), ("cancelled", {}),
+                                 ("queued", {"startedAt": None}), ("failed", {"startedAt": None}),
+                                 ("interrupted", {"startedAt": None}), ("completed", {})):
+                with self.subTest(status=status, data=data), closing(sqlite3.connect(db)) as con:
+                    con.execute("UPDATE orchestration_v2_projection_runs SET status=?, payload_json=? "
+                                "WHERE ordinal=5", (status, json.dumps(data)))
+                    con.commit()
+                    self.assertFalse(check()[0])
 
     def test_installer_codex_merge_trust_and_uninstall_preserves_orca(self) -> None:
         with tempfile.TemporaryDirectory() as td:
